@@ -22,6 +22,15 @@ const allFiles = Array.isArray(input.files)
   ? [...new Set(input.files.filter(f => typeof f === 'string' && f.trim()).map(f => f.trim().replace(/\\/g, '/')))]
   : []
 const FILES = allFiles.slice(0, MAX_FILES)
+// Ganz gelöschte Dateien (git diff --diff-filter=D). Ihr Inhalt ist nicht mehr lesbar, aber mit ihnen kann eine
+// Absicherung wegfallen, die nur über Konvention geladen wurde (z. B. middleware.ts, ein Plugin-Ordner).
+const MAX_DELETED = 100
+const allDeleted = Array.isArray(input.deleted)
+  ? [...new Set(input.deleted.filter(f => typeof f === 'string' && f.trim()).map(f => f.trim().replace(/\\/g, '/')))]
+  : []
+const DELETED = allDeleted.slice(0, MAX_DELETED)
+// Diff-Modus: geänderte oder gelöschte Dateien übergeben
+const DIFF_MODE = FILES.length > 0 || DELETED.length > 0
 const BASE_REF = typeof input.baseRef === 'string' && input.baseRef.trim() ? input.baseRef.trim() : ''
 // Zeilenangaben im Diff-Modus: input.diff ist die gefilterte Ausgabe von "git diff -U0", also nur Zeilen
 // wie "+++ b/src/api.js" und "@@ -10,2 +10,5 @@". Die Zeilen beziehen sich auf den Stand im Arbeitsverzeichnis.
@@ -30,6 +39,7 @@ const MAX_RANGES_PER_FILE = 20
 const DIFF_NEAR_LINES = 3
 const DIFF = FILES.length ? parseDiff(Array.isArray(input.diff) ? input.diff.join('\n') : input.diff) : new Map()
 const FILE_KEYS = new Set(FILES.map(normPath))
+const DELETED_KEYS = new Set(DELETED.map(normPath))
 const HAS_LINE_INFO = [...DIFF.keys()].some(k => FILE_KEYS.has(k))
 // Sprache, in der die Agents ihre Texte schreiben (Titel, Angriffsweg, Fix, Begründungen).
 const LANGUAGE = typeof input.language === 'string' && input.language.trim() ? input.language.trim().slice(0, 40) : 'Deutsch'
@@ -57,7 +67,7 @@ const MAX_PLAN_AREAS = 8
 // Vorschläge für den nächsten Lauf im Ergebnis
 const MAX_NEXT_STEPS = 5
 // Muss zu .claude-plugin/plugin.json passen (ein Test prüft das)
-const VERSION = '0.7.1'
+const VERSION = '0.8.0'
 const MIN_CONFIDENCE = 7
 const VOTES_NEEDED = 2
 // Gegenprüfung: Funde werden in Gruppen zu BATCH_SIZE aufgeteilt, jede Gruppe prüfen alle 3 Prüfer.
@@ -80,9 +90,13 @@ if (FILES.length) {
   log(HAS_LINE_INFO
     ? `Diff-Modus: Zeilenangaben für ${withLines} von ${FILES.length} Dateien.`
     : 'Diff-Modus ohne Zeilenangaben: die Prüfer sehen nur die Dateiliste.')
-} else if (input.diff) {
+} else if (input.diff && !DELETED.length) {
   log('Zeilenangaben ohne Dateiliste (files) werden ignoriert, geprüft wird der ganze Scope.')
 }
+if (allDeleted.length > MAX_DELETED) {
+  log(`Diff-Modus: ${allDeleted.length} gelöschte Dateien, nur die ersten ${MAX_DELETED} werden den Prüfern genannt.`)
+}
+if (DELETED.length) log(`Diff-Modus: ${DELETED.length} gelöschte Dateien, die Prüfer suchen nach weggefallenen Absicherungen.`)
 
 // ---------------------------------------------------------------------------
 // Die 15 Schwerpunkte (je ein Agent)
@@ -189,10 +203,10 @@ const LENSES = requestedLenses.length ? ALL_LENSES.filter(l => requestedLenses.i
 if (UNKNOWN_LENSES.length) log(`Unbekannte Schwerpunkte ignoriert: ${UNKNOWN_LENSES.join(', ')}`)
 if (LENSES.length < ALL_LENSES.length && LENSES.length) log(`Nur ${LENSES.length} von ${ALL_LENSES.length} Schwerpunkten: ${LENSES.map(l => l.id).join(', ')}`)
 // 'plan': nur Erkundung und Plan; 'auto': Plan, wenn das Repo groß genug ist, sonst normaler Check; 'aus': normaler Check
-const PLAN_MODE = input.plan === true && !FILES.length
+const PLAN_MODE = input.plan === true && !DIFF_MODE
   ? 'plan'
-  : input.plan === false || SCOPE !== '.' || FILES.length || requestedLenses.length || RUN_ALL_LENSES ? 'aus' : 'auto'
-if (input.plan === true && FILES.length) log('Prüfplan im Diff-Modus nicht möglich, die Änderungen werden direkt geprüft.')
+  : input.plan === false || SCOPE !== '.' || DIFF_MODE || requestedLenses.length || RUN_ALL_LENSES ? 'aus' : 'auto'
+if (input.plan === true && DIFF_MODE) log('Prüfplan im Diff-Modus nicht möglich, die Änderungen werden direkt geprüft.')
 // Nach der Erkundung: die Schwerpunkte, die wirklich einen Prüfer bekommen, und die ohne Bezug übersprungenen
 let activeLenses = LENSES
 let skippedLenses = []
@@ -434,6 +448,18 @@ function separateVotes(list) {
     .filter(Boolean)
 }
 
+// Ausgefallene Agents mit Grund, damit der Bericht unterscheiden kann, ob z. B. ein Budget erschöpft war,
+// ein Agent übersprungen wurde oder der Agent-Typ fehlt. Ein Agent ohne Ergebnis (null) wurde vom Nutzer
+// übersprungen oder ist nach den Wiederholungen an einem API-Fehler gescheitert.
+const MAX_FAILURES = 30
+const failures = []
+let failuresDropped = 0
+function recordFailure(label, err) {
+  const error = err === null ? 'kein Ergebnis (übersprungen oder abgebrochen)' : errorText(err).slice(0, 300)
+  if (failures.length < MAX_FAILURES) failures.push({ label, error })
+  else failuresDropped++
+}
+
 // Arbeitet die Liste mit höchstens `limit` gleichzeitig laufenden Agents ab.
 // Sobald einer fertig ist, startet der nächste. Gestartet wird immer in Listenreihenfolge,
 // damit ein Resume dieselbe Folge von agent()-Aufrufen sieht.
@@ -443,11 +469,17 @@ async function runPool(items, limit, fn, labelOf) {
   async function worker() {
     while (nextIndex < items.length) {
       const i = nextIndex++
+      const label = labelOf ? labelOf(items[i], i) : `Agent ${i + 1}`
       try {
-        results[i] = await fn(items[i], i)
+        results[i] = (await fn(items[i], i)) || null
+        if (!results[i]) {
+          recordFailure(label, null)
+          log(`${label} hat kein Ergebnis geliefert.`)
+        }
       } catch (err) {
         results[i] = null
-        log(`${labelOf ? labelOf(items[i], i) : `Agent ${i + 1}`} ist ausgefallen: ${errorText(err)}`)
+        recordFailure(label, err)
+        log(`${label} ist ausgefallen: ${errorText(err)}`)
       }
     }
   }
@@ -560,11 +592,11 @@ const auditCommand = (path, extra) => `/security-audit:audit${path && path !== '
 // Basis-Ref nur übernehmen, wenn er wie ein git-Ref aussieht
 const SAFE_BASE_REF = /^[\w./@^~-]{1,100}$/.test(BASE_REF) && !BASE_REF.startsWith('-') ? BASE_REF : ''
 // Der Befehl für den aktuellen Scope, z. B. um einzelne Schwerpunkte zu wiederholen
-const currentCommand = extra => auditCommand(SCOPE, [FILES.length ? `--diff${SAFE_BASE_REF ? ` ${SAFE_BASE_REF}` : ''}` : '', extra].filter(Boolean).join(' '))
+const currentCommand = extra => auditCommand(SCOPE, [DIFF_MODE ? `--diff${SAFE_BASE_REF ? ` ${SAFE_BASE_REF}` : ''}` : '', extra].filter(Boolean).join(' '))
 
 function insideScope(path) {
   const key = normPath(path)
-  if (FILES.length) return FILE_KEYS.has(key)
+  if (DIFF_MODE) return FILE_KEYS.has(key) || DELETED_KEYS.has(key)
   const scopeKey = normPath(safeRepoPath(SCOPE) || SCOPE)
   return scopeKey === '.' || key === scopeKey || key.startsWith(`${scopeKey}/`)
 }
@@ -633,10 +665,11 @@ function describeChanges(file) {
   return `${file}: ${parts.join('; ')}`
 }
 
-// Wo ein Fund im Diff-Modus liegt. Ohne Zeilenangaben undefined.
+// Wo ein Fund im Diff-Modus liegt. Ohne Zeilenangaben undefined, außer bei gelöschten Dateien.
 function diffLocation(f) {
-  if (!HAS_LINE_INFO) return undefined
   const key = normPath(f.file)
+  if (DELETED_KEYS.has(key)) return 'gelöschte Datei'
+  if (!HAS_LINE_INFO) return undefined
   if (!FILE_KEYS.has(key)) return 'außerhalb der Änderungen'
   const c = DIFF.get(key)
   if (!c || (!c.added.length && !c.removedAfter.length)) return 'geänderte Datei'
@@ -708,10 +741,18 @@ function collectInjectionAttempts(list, reportedBy) {
 }
 
 function scopeText(forReviewer) {
-  if (!FILES.length) {
+  if (!DIFF_MODE) {
     return `Scope: ${SCOPE} (relativ zum Arbeitsverzeichnis).${forReviewer ? ' Dateien außerhalb darfst du lesen, um Datenflüsse nachzuvollziehen.' : ''}`
   }
-  const head = `Diff-Modus${BASE_REF ? ` (Änderungen gegenüber ${BASE_REF})` : ''}: Im Fokus stehen nur diese ${FILES.length} geänderten Dateien. Andere Dateien darfst du lesen, um Datenflüsse nachzuvollziehen.`
+  return [changedFilesText(forReviewer), deletedFilesText(forReviewer)].filter(Boolean).join('\n\n')
+}
+
+function changedFilesText(forReviewer) {
+  const ref = BASE_REF ? ` (Änderungen gegenüber ${BASE_REF})` : ''
+  if (!FILES.length) {
+    return `Diff-Modus${ref}: Es wurden nur Dateien gelöscht, keine geändert. Im Fokus steht, was mit den gelöschten Dateien weggefallen ist. Alle übrigen Dateien darfst du lesen.`
+  }
+  const head = `Diff-Modus${ref}: Im Fokus stehen nur diese ${FILES.length} geänderten Dateien. Andere Dateien darfst du lesen, um Datenflüsse nachzuvollziehen.`
   if (!HAS_LINE_INFO) {
     const rule = forReviewer ? '\nMelde nur Lücken, die in diesen Dateien liegen oder durch ihre Änderungen entstehen oder erreichbar werden.' : ''
     return `${head}${rule}\n${bullets(FILES)}`
@@ -721,6 +762,17 @@ function scopeText(forReviewer) {
     ? '\nLies zuerst die geänderten Zeilen und den Code drumherum. Melde nur Lücken, die in geänderten Zeilen liegen oder durch die Änderungen entstehen oder erreichbar werden; die gefährliche Stelle selbst darf auch woanders liegen. Prüfe an gelöschten Stellen, ob eine Prüfung, Validierung oder Absicherung fehlt, die der Code drumherum erwarten lässt.'
     : ''
   return `${head}${lines}${rule}\n${bullets(FILES.map(describeChanges))}`
+}
+
+// Ganz gelöschte Dateien: Ihr Inhalt ist weg, aber Verweise, Konfiguration und Konventionen des Frameworks
+// zeigen, ob damit eine Absicherung entfallen ist.
+function deletedFilesText(forReviewer) {
+  if (!DELETED.length) return ''
+  const head = `Gelöscht wurden diese ${DELETED.length} Dateien. Ihren alten Inhalt kannst du nicht lesen.`
+  const rule = forReviewer
+    ? '\nPrüfe, ob mit ihnen eine Absicherung weggefallen ist: Middleware, Auth- oder Rechteprüfung, Validierung, Sanitizer, CSRF-Schutz, Sicherheits-Konfiguration. Schließe aus Dateiname, Ordner, verbliebenen Verweisen (Grep nach dem Dateinamen) und Konventionen des Frameworks, die Dateien automatisch laden (z. B. middleware.ts in Next.js, Policies, Plugin- oder Hook-Ordner). Melde so einen Fund nur, wenn du die Stelle zeigen kannst, die jetzt ungeschützt ist, und gib diese Stelle als file und line an.'
+    : ''
+  return `${head}${rule}\n${bullets(DELETED)}`
 }
 
 // 'abgeschaltet': per args aus (Node fehlt), 'nicht verfügbar': Advisory-Agent-Typ fehlt,
@@ -742,9 +794,11 @@ function stats(extra) {
     lensesIrrelevant: skippedLenses.length,
     unknownLenses: UNKNOWN_LENSES,
     maxParallel: MAX_PARALLEL,
-    mode: FILES.length ? 'diff' : 'full',
+    mode: DIFF_MODE ? 'diff' : 'full',
     focusFiles: FILES.length,
     focusFilesDropped: allFiles.length - FILES.length,
+    deletedFiles: DELETED.length,
+    deletedFilesDropped: allDeleted.length - DELETED.length,
     focusFilesWithLines: HAS_LINE_INFO ? FILES.filter(f => DIFF.has(normPath(f))).length : 0,
     readOnlyEnforced: unrestrictedAgents === 0,
     unrestrictedAgents,
@@ -752,6 +806,7 @@ function stats(extra) {
     networkLock,
     offlineFallbacks,
     agentsStarted,
+    agentsFailed: failures.length + failuresDropped,
     ...extra,
   }
 }
@@ -793,8 +848,8 @@ Finde heraus:
 1. Was das Projekt ist, welcher Stack verwendet wird und wie es betrieben wird (Dockerfile, CI, Deploy-Konfiguration).
 2. Die Einstiegspunkte: HTTP-Routen und Controller, API-Handler, Formulare, Datei-Uploads, Webhooks, Queues, CLI, Cron-Jobs, LLM-Anbindungen.
 3. Die Vertrauensgrenzen: wo Daten von Nutzern, fremden Systemen oder Modellen ins System kommen, und wie Anmeldung und Rechte geregelt sind.
-4. Für jeden der folgenden Schwerpunkte die Dateien oder Ordner, die ein Prüfer zuerst ansehen sollte, plus eine kurze Notiz. Gib für jeden Schwerpunkt einen Eintrag in lensHints ab, auch wenn er hier kaum relevant ist (dann leere paths und eine kurze Begründung).${FILES.length ? ' Im Diff-Modus: die geänderten Dateien und ihre Aufrufer.' : ''}
-5. relevant: Manche Schwerpunkte haben ein Kriterium "Kein Bezug, wenn". Setze relevant auf false nur, wenn du mit Grep und Glob nach den typischen Mustern gesucht hast und das Kriterium im ${FILES.length ? 'Diff (geänderte Dateien und was sie aufrufen)' : 'Scope'} sicher zutrifft; dann leere paths und in note, wonach du gesucht hast. Für so einen Schwerpunkt läuft dann kein eigener Prüfer, ein Irrtum kostet also Funde. Im Zweifel true. Schwerpunkte ohne Kriterium sind immer relevant.
+4. Für jeden der folgenden Schwerpunkte die Dateien oder Ordner, die ein Prüfer zuerst ansehen sollte, plus eine kurze Notiz. Gib für jeden Schwerpunkt einen Eintrag in lensHints ab, auch wenn er hier kaum relevant ist (dann leere paths und eine kurze Begründung).${DIFF_MODE ? ` Im Diff-Modus: die geänderten Dateien und ihre Aufrufer${DELETED.length ? ', dazu Code, der sich auf die gelöschten Dateien bezog oder von ihnen geschützt wurde' : ''}.` : ''}
+5. relevant: Manche Schwerpunkte haben ein Kriterium "Kein Bezug, wenn". Setze relevant auf false nur, wenn du mit Grep und Glob nach den typischen Mustern gesucht hast und das Kriterium im ${DIFF_MODE ? 'Diff (geänderte Dateien und was sie aufrufen)' : 'Scope'} sicher zutrifft; dann leere paths und in note, wonach du gesucht hast. Für so einen Schwerpunkt läuft dann kein eigener Prüfer, ein Irrtum kostet also Funde. Im Zweifel true. Schwerpunkte ohne Kriterium sind immer relevant.
 
 Schwerpunkte:
 ${LENSES.map(l => `- ${l.id}: ${l.name}${l.irrelevantIf ? `\n  Kein Bezug, wenn: ${l.irrelevantIf}` : ''}`).join('\n')}
@@ -814,7 +869,16 @@ Prüfplan (zusätzlich):
 const needsLock = ADVISORY_LOOKUP && PLAN_MODE !== 'plan' && LENSES.some(l => l.advisoryLookup)
 const [scout, lockResult] = await Promise.all([
   // medium statt low: Die Erkundung entscheidet auch, welche Schwerpunkte keinen eigenen Prüfer brauchen.
-  runAgent(scoutPrompt, { label: 'erkunden', phase: 'Erkunden', schema: PLAN_MODE === 'aus' ? SCOUT_SCHEMA : PLAN_SCOUT_SCHEMA, effort: 'medium' }, false).catch(() => null),
+  runAgent(scoutPrompt, { label: 'erkunden', phase: 'Erkunden', schema: PLAN_MODE === 'aus' ? SCOUT_SCHEMA : PLAN_SCOUT_SCHEMA, effort: 'medium' }, false).then(
+    r => {
+      if (!r) recordFailure('Erkundung', null)
+      return r || null
+    },
+    err => {
+      recordFailure('Erkundung', err)
+      return null
+    }
+  ),
   needsLock ? checkNetworkLock().catch(() => 'nicht geprüft') : Promise.resolve('nicht nötig'),
 ])
 networkLock = lockResult
@@ -878,6 +942,7 @@ if (PLAN_MODE !== 'aus') {
       codeFiles,
       plan: areas,
       fullRepoCommand: auditCommand(SCOPE, '--ganz'),
+      failures,
       injectionAttempts,
       stats: stats({ reviewers: 0, lenses: [], planAreas: areas.length, planAreasDropped: dropped }),
     })
@@ -897,7 +962,7 @@ function irrelevantHint(lens) {
 skippedLenses = LENSES.filter(l => irrelevantHint(l)).map(l => ({ id: l.id, lens: l.name, reason: irrelevantHint(l).note || '' }))
 activeLenses = LENSES.filter(l => !irrelevantHint(l))
 if (skippedLenses.length) {
-  log(`Ohne Bezug im ${FILES.length ? 'Diff' : 'Scope'}, kein eigener Prüfer: ${skippedLenses.map(s => s.id).join(', ')}`)
+  log(`Ohne Bezug im ${DIFF_MODE ? 'Diff' : 'Scope'}, kein eigener Prüfer: ${skippedLenses.map(s => s.id).join(', ')}`)
 }
 
 const repoContext = `Projekt: ${map.summary}
@@ -917,8 +982,8 @@ phase('Prüfen')
 log(`${activeLenses.length} Prüfer starten, höchstens ${MAX_PARALLEL} gleichzeitig.`)
 
 // Nur bei einem Teil des Repos (Pfad oder Diff): Bereiche außerhalb, die einen eigenen Lauf verdienen
-const followUpRule = SCOPE !== '.' || FILES.length
-  ? `\n- followUps: Bereiche außerhalb ${FILES.length ? 'der geänderten Dateien' : 'des Scopes'} (Ordner oder Datei, Pfad relativ zum Repo-Root), in die du beim Verfolgen von Datenflüssen geschaut hast und die einen eigenen Check verdienen, mit einem Satz Grund. Was dort nicht mit deinem Auftrag zusammenhängt, meldest du nicht als Fund, sondern nennst es hier. Sonst leer.`
+const followUpRule = SCOPE !== '.' || DIFF_MODE
+  ? `\n- followUps: Bereiche außerhalb ${DIFF_MODE ? 'der geänderten Dateien' : 'des Scopes'} (Ordner oder Datei, Pfad relativ zum Repo-Root), in die du beim Verfolgen von Datenflüssen geschaut hast und die einen eigenen Check verdienen, mit einem Satz Grund. Was dort nicht mit deinem Auftrag zusammenhängt, meldest du nicht als Fund, sondern nennst es hier. Sonst leer.`
   : ''
 
 function reviewerPrompt(lens, network) {
@@ -1063,24 +1128,32 @@ let rejected = []
 let unvalidated = []
 let validationAgents = 0
 let validationAgentsFailed = 0
+// Funde, über die wegen ausgefallener Gegenprüfer nicht entschieden ist (Teil von unvalidated)
+let undecided = 0
+// Warum ein Fund in unvalidated steht
+const UNVALIDATED_OVER_LIMIT = 'Obergrenze'
+const UNVALIDATED_UNDECIDED = 'Gegenprüfer ausgefallen'
+
+const unvalidatedEntry = (f, reason) => ({
+  id: f.id,
+  title: f.title,
+  severity: f.severity,
+  category: f.category,
+  file: f.file,
+  line: f.line,
+  confidence: f.confidence,
+  diffLocation: f.diffLocation,
+  reason,
+})
 
 if (merged.length === 0) {
   log('Keine Funde, die Gegenprüfung entfällt.')
 } else {
   // merged ist nach Schwere und Konfidenz sortiert: die stärksten Funde werden geprüft
   const toValidate = merged.slice(0, MAX_VALIDATED)
-  unvalidated = merged.slice(MAX_VALIDATED).map(f => ({
-    id: f.id,
-    title: f.title,
-    severity: f.severity,
-    category: f.category,
-    file: f.file,
-    line: f.line,
-    confidence: f.confidence,
-    diffLocation: f.diffLocation,
-  }))
-  if (unvalidated.length) {
-    log(`${unvalidated.length} Funde über der Obergrenze von ${MAX_VALIDATED} werden nicht gegengeprüft und als ungeprüft gemeldet.`)
+  const overLimit = merged.slice(MAX_VALIDATED).map(f => unvalidatedEntry(f, UNVALIDATED_OVER_LIMIT))
+  if (overLimit.length) {
+    log(`${overLimit.length} Funde über der Obergrenze von ${MAX_VALIDATED} werden nicht gegengeprüft und als ungeprüft gemeldet.`)
   }
 
   // Gruppen nach Ort bilden, damit ein Prüfer zusammenhängenden Code am Stück liest.
@@ -1175,6 +1248,7 @@ ${JSON.stringify(items, null, 2)}`
     log(`${validationAgentsFailed} von ${jobs.length} Prüfer-Agents sind ausgefallen. Bestätigt wird trotzdem nur mit ${VOTES_NEEDED} Stimmen.`)
   }
 
+  const open = []
   for (const f of toValidate) {
     const notes = notesById[f.id] || []
     const yes = notes.filter(n => n.isReal && (n.severity === 'P0' || n.severity === 'P1'))
@@ -1212,6 +1286,15 @@ ${JSON.stringify(items, null, 2)}`
         validatorNotes: notes,
         ...common,
       })
+    } else if (yes.length + missingVotes >= VOTES_NEEDED) {
+      // Die fehlenden Stimmen hätten den Fund noch bestätigen können: Das ist kein "verworfen", sondern offen.
+      open.push({
+        ...unvalidatedEntry(f, UNVALIDATED_UNDECIDED),
+        votes: `${yes.length}/${VALIDATORS.length}`,
+        missingVotes,
+        validatorNotes: notes,
+        ...common,
+      })
     } else {
       rejected.push({
         id: f.id,
@@ -1228,8 +1311,13 @@ ${JSON.stringify(items, null, 2)}`
   }
 
   confirmed.sort((a, b) => severityRank(a.severity) - severityRank(b.severity))
-  log(`${confirmed.length} bestätigt, ${rejected.length} verworfen.`)
+  undecided = open.length
+  unvalidated = [...open, ...overLimit]
+  log(`${confirmed.length} bestätigt, ${rejected.length} verworfen${undecided ? `, ${undecided} offen, weil Gegenprüfer ausgefallen sind` : ''}.`)
 }
+
+// Funde, an deren Stelle weitere Meldungen eigenständig bestätigt wurden, egal wie der Hauptfund ausging
+const withAlsoConfirmed = () => [...confirmed, ...rejected, ...unvalidated].filter(f => f.alsoConfirmed && f.alsoConfirmed.length)
 
 // ---------------------------------------------------------------------------
 // SARIF 2.1.0 (nur mit args.sarif): bestätigte Funde plus eigenständig bestätigte weitere Meldungen.
@@ -1239,8 +1327,9 @@ ${JSON.stringify(items, null, 2)}`
 
 const SECURITY_SEVERITY = { P0: '9.5', P1: '7.5' }
 
+// encodeURI lässt # und ? stehen; in einer URI würden sie den Pfad abschneiden (Fragment bzw. Query)
 function sarifUri(file) {
-  return encodeURI(String(file || '').replace(/\\/g, '/').replace(/^\.\//, ''))
+  return encodeURI(String(file || '').replace(/\\/g, '/').replace(/^\.\//, '')).replace(/[#?]/g, c => (c === '#' ? '%23' : '%3F'))
 }
 
 function buildSarif() {
@@ -1248,8 +1337,8 @@ function buildSarif() {
   for (const f of confirmed) {
     entries.push({ id: f.id, title: f.title, severity: f.severity, category: f.category, file: f.file, line: f.line, exploit: f.exploit, fix: f.fix, votes: f.votes, diffLocation: f.diffLocation })
   }
-  for (const f of [...confirmed, ...rejected]) {
-    for (const a of f.alsoConfirmed || []) {
+  for (const f of withAlsoConfirmed()) {
+    for (const a of f.alsoConfirmed) {
       entries.push({ id: a.id, title: a.title, severity: a.severity, category: a.category, file: f.file, line: a.line, exploit: a.exploit, votes: a.votes, sameSpotAs: f.id })
     }
   }
@@ -1315,12 +1404,24 @@ function buildNextSteps() {
     const ids = failedLenses.map(l => l.id)
     steps.push({ kind: 'ausgefallen', reason: `Diese Schwerpunkte sind ausgefallen und nicht geprüft: ${ids.join(', ')}.`, command: currentCommand(`--nur ${ids.join(',')}`) })
   }
-  if (unvalidated.length) {
-    const categories = [...new Set(unvalidated.map(f => f.category).filter(c => LENS_IDS.includes(c)))]
+  const lensesOf = list => {
+    const categories = [...new Set(list.map(f => f.category).filter(c => LENS_IDS.includes(c)))]
+    return categories.length ? `--nur ${categories.join(',')}` : ''
+  }
+  const open = unvalidated.filter(f => f.reason === UNVALIDATED_UNDECIDED)
+  if (open.length) {
+    steps.push({
+      kind: 'offen',
+      reason: `${open.length} Funde sind offen, weil Gegenprüfer ausgefallen sind. Den Lauf fortzusetzen ist meist günstiger, weil fertige Agents aus dem Cache kommen; der Befehl startet ihre Schwerpunkte neu.`,
+      command: currentCommand(lensesOf(open)),
+    })
+  }
+  const overLimit = unvalidated.filter(f => f.reason === UNVALIDATED_OVER_LIMIT)
+  if (overLimit.length) {
     steps.push({
       kind: 'ungeprüft',
-      reason: `${unvalidated.length} Funde wurden wegen der Obergrenze von ${MAX_VALIDATED} nicht gegengeprüft. Ein Lauf nur mit ihren Schwerpunkten prüft sie gegen.`,
-      command: currentCommand(categories.length ? `--nur ${categories.join(',')}` : ''),
+      reason: `${overLimit.length} Funde wurden wegen der Obergrenze von ${MAX_VALIDATED} nicht gegengeprüft. Ein Lauf nur mit ihren Schwerpunkten prüft sie gegen.`,
+      command: currentCommand(lensesOf(overLimit)),
     })
   }
   return steps.slice(0, MAX_NEXT_STEPS)
@@ -1331,7 +1432,7 @@ function buildNextSteps() {
 function buildSummary() {
   const list = [
     ...confirmed.map(f => ({ id: f.id, severity: f.severity, title: f.title, category: f.category, file: f.file, line: f.line })),
-    ...[...confirmed, ...rejected].flatMap(f => (f.alsoConfirmed || []).map(a => ({
+    ...withAlsoConfirmed().flatMap(f => f.alsoConfirmed.map(a => ({
       id: a.id, severity: a.severity, title: a.title, category: a.category, file: f.file, line: a.line,
     }))),
   ].sort((a, b) => severityRank(a.severity) - severityRank(b.severity))
@@ -1344,6 +1445,7 @@ function buildSummary() {
       P1: list.filter(f => f.severity === 'P1').length,
       rejected: rejected.length,
       unvalidated: unvalidated.length,
+      undecided,
       lensesFailed: failedLenses.length,
       lensesSkipped: skippedLenses.length,
     },
@@ -1365,6 +1467,7 @@ return deepMask({
     validationAgents,
     validationAgentsFailed,
     unvalidated: unvalidated.length,
+    undecided,
     confirmed: confirmed.length,
     rejected: rejected.length,
   }),
@@ -1373,6 +1476,7 @@ return deepMask({
   unvalidated,
   injectionAttempts,
   gaps: failedLenses.map(l => l.name),
+  failures,
   skippedLenses,
   coverage,
   nextSteps: buildNextSteps(),

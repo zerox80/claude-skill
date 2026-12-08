@@ -44,7 +44,7 @@ Works on Windows, macOS and Linux. The CVE lookup with its network lock (see [Se
 
 - Without a path the whole repo is checked; with a path only that part. Other files are read only to follow data flows. Quote paths with spaces: `/security-audit:audit "my folder"`.
 - For a larger repo the scout comes back with a review plan first (see [Review plan](#review-plan)). `--plan` asks for one even in a small repo, `--full` (or `--ganz`) checks everything in one run without a plan.
-- `--diff` checks only what changed against the base branch (default: the default branch of `origin`), including uncommitted and new files. Useful before opening a pull request. At most 300 files are in focus.
+- `--diff` checks only what changed against the base branch (default: the default branch of `origin`), including uncommitted, new and deleted files. Useful before opening a pull request. At most 300 files are in focus.
 - `--only` (or `--nur`) runs only the listed lenses (ids below).
 - `--all` (or `--alle`) gives every one of the 15 lenses its own reviewer, even when the scout finds nothing for it to look at (see [Lenses without a target](#lenses-without-a-target)).
 - `--sarif` also writes confirmed findings as SARIF 2.1.0, by default to `security-audit.sarif` (see [SARIF](#sarif)).
@@ -57,7 +57,7 @@ One reviewer per lens across a whole monorepo can only skim each file. So the au
 2. **Choice**: Claude asks what to check: all areas one after another, single areas (several at once) or the whole repo in one run.
 3. **Report per area**: Each chosen area is audited on its own. Its report comes right away, then the next area starts without asking again ("Area 2 of 3").
 4. **Overall report**: After the last area, an overview of everything: findings per area as a table, all confirmed findings with P0 first, areas that were not chosen with their command. Claude saves it as `security-audit-bericht.md` if you want.
-5. **Next**: Every report ends with suggestions for what to check next, each with its command: the next area from the plan, folders outside the scope that reviewers ran into while tracing data flows (those named by several reviewers first), lenses that failed, and findings left unvalidated because of the limit.
+5. **Next**: Every report ends with suggestions for what to check next, each with its command: the next area from the plan, folders outside the scope that reviewers ran into while tracing data flows (those named by several reviewers first), lenses that failed, open findings (see [Resume](#resume-instead-of-starting-over)), and findings left unvalidated because of the limit.
 
 Paths in the plan and in the suggestions come from scouting someone else's repo. The workflow only lets plain relative paths through (no `..`, nothing absolute, nothing starting with `-`, no special characters), and Claude only runs `/security-audit:audit` with them.
 
@@ -77,7 +77,7 @@ The 3 validator angles: reachability, technical correctness and mitigations, imp
 
 Findings at the same spot (same file; same category at most 5 lines apart, different category at most 2) are merged. Exceptions: dependencies only on the same line, because each line of a manifest is a different package, and findings without a line only with the same category and title. The other reports are not lost: up to 20 travel with the main finding under their own id (`F3.1`, `F3.2`, ...), any further one becomes a finding of its own. If at least 2 validators see a carried report as a separate issue, it becomes a confirmed finding, with its severity set by their votes rather than by the reporter.
 
-At most 48 findings are validated; the rest is returned and shown as "unvalidated".
+At most 48 findings are validated; the rest is returned and shown as "unvalidated". A finding is rejected only with at least 2 votes against it. If validators fail (agent skipped, API error, budget exhausted) and their missing votes could still have confirmed a finding, it is reported as "open", not as rejected. Why an agent failed is listed under `failures` in the result.
 
 ## Cost
 
@@ -92,6 +92,10 @@ Every agent reads code, so cost grows with the size of the scope and the number 
 | Upper bound: 15 lenses, 48 or more findings | 53, up to 56 when dependency findings form their own groups |
 
 A path, `--diff` (reviewers go straight to the changed lines) and `--only` make a run cheaper. The limit of 5 parallel agents changes the duration, not the cost. What a run costs in dollars is measured by `claude plugin eval` (see [Measuring the hit rate](#measuring-the-hit-rate-evals)).
+
+### Resume instead of starting over
+
+If a run stops (usage limit, stopped by hand) or findings stay open because validators failed, Claude offers to resume it: the workflow is started again with the same arguments and the `runId` of the first run (`resumeFromRunId`). Agents that had already finished come from the cache at no cost; work starts again only from the first agent that failed. This works within the same session only.
 
 ## Lenses without a target
 
@@ -122,6 +126,8 @@ Before the start, Claude uses git to find the changed files and, per file, the c
 ```
 
 They read these spots first and report only issues that sit there or are introduced or exposed by the change. Where code was deleted, they check whether a safeguard went missing. They cannot see the deleted code itself because they have no shell. New, untracked files are read in full.
+
+Files that were deleted entirely are passed to the reviewers as a separate list. That catches a branch that removes a safeguard the framework loads by file name only, such as `middleware.ts` in Next.js or a policy in a folder the framework scans. A branch that only deletes files is checked as well. Findings of this kind point to the spot that is now unprotected.
 
 Each finding says where it is: in changed lines, only in a changed file, or outside the changes.
 
@@ -197,7 +203,7 @@ npm test
 claude plugin validate . --strict
 ```
 
-The tests run `workflow.js` with stubbed agents (no real agents, no cost) and cover parallelism, agent types, stopping without the write lock, the network lock self-test against the real hook, switching off the CVE lookup, merging, voting by id and the severity of carried reports, limits, diff mode with line ranges, lens selection and skipping, the review plan (when it appears, ranking, unsafe paths), suggestions for the next run, SARIF, language and masking. On top come the hook itself (started like Claude Code does, with JSON on stdin), the eval cases and the eval table script. CI runs them on Linux, Windows and macOS.
+The tests run `workflow.js` with stubbed agents (no real agents, no cost) and cover parallelism, agent types, stopping without the write lock, the network lock self-test against the real hook, switching off the CVE lookup, merging, voting by id and the severity of carried reports, limits, open findings when validators fail, failure reasons, diff mode with line ranges and deleted files, lens selection and skipping, the review plan (when it appears, ranking, unsafe paths), suggestions for the next run, SARIF, language and masking. On top come the hook itself (started like Claude Code does, with JSON on stdin), the eval cases and the eval table script. CI runs them on Linux, Windows and macOS.
 
 ## License
 

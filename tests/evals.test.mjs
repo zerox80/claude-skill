@@ -231,6 +231,9 @@ test('Diff-Fall: die Befehle aus SKILL.md liefern Zeilenangaben, die der Workflo
       ...sh('git -c core.quotePath=false ls-files --others --exclude-standard').split('\n'),
     ].map(s => s.trim()).filter(Boolean)
     assert.deepEqual([...new Set(files)].sort(), ['routes/export.js', 'routes/orders.js', 'server.js'])
+    // Gelöschte Dateien: der Befehl aus SKILL.md, im Diff-Fall gibt es keine
+    assert.match(skill, /`git -c core\.quotePath=false diff --name-only --diff-filter=D <abzweigpunkt>`/)
+    assert.equal(sh(`git -c core.quotePath=false diff --name-only --diff-filter=D ${mergeBase}`).trim(), '')
 
     const diff = sh(bashFilter.replace('<abzweigpunkt>', mergeBase))
     assert.match(diff, /^\+\+\+ b\/routes\/orders\.js$/m)

@@ -42,7 +42,7 @@ Läuft unter Windows, macOS und Linux. Für den CVE-Abgleich mit Netzwerk-Sperre
 
 - Ohne Pfad wird das ganze Repo geprüft, mit Pfad nur dieser Bereich. Andere Dateien werden nur gelesen, um Datenflüsse nachzuvollziehen. Pfade mit Leerzeichen in Anführungszeichen: `/security-audit:audit "mein ordner"`.
 - Bei einem größeren Repo kommt nach der Erkundung erst ein Prüfplan (siehe [Prüfplan](#prüfplan)). `--plan` fordert ihn auch bei kleinen Repos an, `--ganz` prüft ohne Plan alles in einem Lauf.
-- `--diff` prüft nur, was sich gegenüber dem Basis-Branch geändert hat (Standard: der Default-Branch von `origin`), inklusive noch nicht committeter und neuer Dateien. Gut vor einem Pull Request. Höchstens 300 Dateien stehen im Fokus.
+- `--diff` prüft nur, was sich gegenüber dem Basis-Branch geändert hat (Standard: der Default-Branch von `origin`), inklusive noch nicht committeter, neuer und ganz gelöschter Dateien. Gut vor einem Pull Request. Höchstens 300 Dateien stehen im Fokus.
 - `--nur` lässt nur die genannten Schwerpunkte laufen (ids siehe unten). Das spart Agents, wenn du weißt, wonach du suchst.
 - `--alle` gibt jedem der 15 Schwerpunkte einen Prüfer, auch denen, für die die Erkundung keinen Bezug findet (siehe [Schwerpunkte ohne Bezug](#schwerpunkte-ohne-bezug)).
 - `--sarif` schreibt die bestätigten Funde zusätzlich als SARIF 2.1.0, standardmäßig nach `security-audit.sarif` (siehe [SARIF](#sarif)).
@@ -56,7 +56,7 @@ Ein Prüfer pro Schwerpunkt über ein ganzes Monorepo liest jede Datei nur oberf
 2. **Auswahl**: Claude fragt, was geprüft werden soll: alle Bereiche nacheinander, einzelne Bereiche (mehrere auf einmal möglich) oder das ganze Repo in einem Lauf.
 3. **Bericht je Bereich**: Jeder gewählte Bereich wird einzeln geprüft. Sein Bericht kommt sofort, dann geht es ohne Rückfrage mit dem nächsten weiter ("Bereich 2 von 3").
 4. **Gesamtbericht**: Nach dem letzten Bereich eine Übersicht über alles: Funde je Bereich als Tabelle, alle bestätigten Funde mit P0 zuerst, nicht gewählte Bereiche mit ihrem Befehl. Auf Wunsch speichert Claude ihn als `security-audit-bericht.md`.
-5. **Als Nächstes**: Am Ende jedes Berichts schlägt Claude vor, was sinnvoll weitergeht, jeweils mit Befehl: der nächste Bereich aus dem Plan, Ordner außerhalb des Scopes, auf die die Prüfer beim Verfolgen von Datenflüssen gestoßen sind (was mehrere Prüfer nennen, zuerst), ausgefallene Schwerpunkte und Funde, die wegen der Obergrenze ungeprüft blieben.
+5. **Als Nächstes**: Am Ende jedes Berichts schlägt Claude vor, was sinnvoll weitergeht, jeweils mit Befehl: der nächste Bereich aus dem Plan, Ordner außerhalb des Scopes, auf die die Prüfer beim Verfolgen von Datenflüssen gestoßen sind (was mehrere Prüfer nennen, zuerst), ausgefallene Schwerpunkte, offene Funde (siehe [Fortsetzen](#fortsetzen-statt-neu-starten)) und Funde, die wegen der Obergrenze ungeprüft blieben.
 
 Die Pfade im Plan und in den Vorschlägen kommen aus der Erkundung des fremden Repos. Der Workflow lässt nur einfache relative Pfade durch (kein `..`, nichts Absolutes, nichts, was mit `-` beginnt, keine Sonderzeichen), Claude startet nur `/security-audit:audit` mit diesen Pfaden.
 
@@ -68,13 +68,13 @@ Mit Pfad, `--diff`, `--nur` oder `--alle` gibt es keinen automatischen Plan; das
 | --- | --- | --- |
 | Erkunden | 1, dazu 1 für den Selbsttest der Netzwerk-Sperre | Stack, Einstiegspunkte, Vertrauensgrenzen, Hinweise pro Schwerpunkt, Schwerpunkte ohne Bezug; daneben prüft ein Agent, ob der Hook wirklich sperrt (siehe [Sicherheit](#sicherheit)) |
 | Prüfen | 8 bis 15 (mit `--nur` weniger), höchstens 5 gleichzeitig | je ein Schwerpunkt, meldet nur P0/P1 mit Konfidenz ab 7 |
-| Validieren | 3 je 4 Funde, höchstens 5 gleichzeitig | Funde nach Datei gruppiert, jede Gruppe prüfen 3 Agents aus eigener Sicht, bestätigt ab 2 von 3 Stimmen |
+| Validieren | 3 je 4 Funde, höchstens 5 gleichzeitig | Funde nach Datei gruppiert, jede Gruppe prüfen 3 Agents aus eigener Sicht, bestätigt ab 2 von 3 Stimmen, verworfen ab 2 Gegenstimmen |
 
 Die 15 Schwerpunkte mit ihren ids: `injection` (Query-Injection), `command-exec` (Command Injection & Codeausführung), `authn` (Authentifizierung), `authz` (Autorisierung), `secrets` (Geheimnisse), `crypto` (Kryptografie), `xss`, `ssrf`, `files` (Dateizugriff & Path Traversal), `deserialization`, `web-config` (CSRF/CORS/Cookies), `logic` (Geschäftslogik), `supply-chain` (Abhängigkeiten & Lieferkette), `infra` (Infrastruktur & CI/CD), `data-exposure` (Datenabfluss & LLM-Integrationen).
 
 Die 3 Prüfsichten: Erreichbarkeit, technische Korrektheit & Schutzmaßnahmen, Auswirkung & Schweregrad.
 
-Insgesamt laufen 1 + 1 (Selbsttest) + Zahl der Schwerpunkte mit Bezug + 3 je angefangene 4 Funde (alle 15 Schwerpunkte, 10 Funde: 26 Agents). Gegengeprüft werden höchstens 48 Funde; der Rest kommt als "ungeprüft" zurück und wird so auch angezeigt.
+Insgesamt laufen 1 + 1 (Selbsttest) + Zahl der Schwerpunkte mit Bezug + 3 je angefangene 4 Funde (alle 15 Schwerpunkte, 10 Funde: 26 Agents). Gegengeprüft werden höchstens 48 Funde; der Rest kommt als "ungeprüft" zurück und wird so auch angezeigt. Fallen Gegenprüfer aus (Agent übersprungen, API-Fehler, Budget erschöpft) und hätten ihre Stimmen einen Fund noch bestätigen können, gilt er als "offen", nicht als verworfen. Warum ein Agent ausgefallen ist, steht im Ergebnis unter `failures`.
 
 Funde an derselben Stelle (gleiche Datei; gleiche Kategorie höchstens 5, andere Kategorie höchstens 2 Zeilen auseinander) werden zusammengeführt. Ausnahmen: Abhängigkeiten nur in derselben Zeile, weil in einem Manifest jede Zeile ein anderes Paket ist, und Funde ohne Zeilenangabe nur bei gleicher Kategorie und gleichem Titel. Die übrigen Meldungen gehen nicht verloren: Bis zu 20 davon sehen die Prüfer beim Hauptfund mit eigener Kennung (`F3.1`, `F3.2`, ...), jede weitere wird ein eigener Fund. Wenn mindestens 2 Prüfer eine mitgeführte Meldung als eigenständiges Problem sehen, erscheint sie als eigener bestätigter Fund. Ihre Schwere bestimmen dann die Prüfer wie beim Hauptfund (P0 nur mit 2 P0-Stimmen), nicht der Melder.
 
@@ -91,6 +91,10 @@ Jeder Agent liest Code, die Kosten wachsen also mit der Größe des Scopes und d
 | Obergrenze: 15 Schwerpunkte, 48 oder mehr Funde | 53, bis 56, wenn Abhängigkeits-Funde eigene Gruppen bilden |
 
 Günstiger wird es mit einem Pfad (`/security-audit:audit src/api`), mit `--diff` (die Prüfer lesen gezielt die geänderten Zeilen) und mit `--nur`. Höchstens 5 Agents laufen gleichzeitig; das ändert die Dauer, nicht die Kosten. Was ein Lauf in Dollar kostet, misst `claude plugin eval` (siehe [Trefferquote messen](#trefferquote-messen-evals)).
+
+### Fortsetzen statt neu starten
+
+Bricht ein Lauf ab (Nutzungslimit, gestoppt) oder bleiben Funde offen, weil Gegenprüfer ausgefallen sind, bietet Claude an, ihn fortzusetzen. Dafür startet Claude den Workflow mit denselben Argumenten und der `runId` des ersten Laufs neu (`resumeFromRunId`). Agents, die schon fertig waren, kommen aus dem Cache und kosten nichts mehr; erst ab dem ersten ausgefallenen Agent wird wieder gearbeitet. Das geht nur in derselben Sitzung.
 
 ## Schwerpunkte ohne Bezug
 
@@ -121,6 +125,8 @@ Vor dem Start ermittelt Claude mit git die geänderten Dateien und, pro Datei, d
 ```
 
 Sie lesen zuerst diese Stellen und melden nur Lücken, die dort liegen oder durch die Änderung entstehen oder erreichbar werden. An gelöschten Stellen prüfen sie, ob eine Absicherung weggefallen ist. Den gelöschten Code selbst sehen sie nicht, weil sie keine Shell haben. Neue, noch nicht versionierte Dateien sehen sie ganz an.
+
+Ganz gelöschte Dateien bekommen die Prüfer als eigene Liste. Damit fällt auf, wenn ein Branch eine Absicherung entfernt, die das Framework nur über den Dateinamen lädt, etwa `middleware.ts` in Next.js oder eine Policy in einem Ordner, den das Framework durchsucht. Ein Branch, der nur Dateien löscht, wird deshalb auch geprüft. Funde dazu stehen an der Stelle, die jetzt ungeschützt ist.
 
 Jeder Fund sagt, wo er liegt: in geänderten Zeilen, nur in einer geänderten Datei oder außerhalb der Änderungen.
 
@@ -228,7 +234,7 @@ npm test
 claude plugin validate . --strict
 ```
 
-Die Tests führen `workflow.js` mit nachgebauten Agents aus (keine echten Agents, keine Kosten) und prüfen Parallelität, Agent-Typen, Abbruch ohne Schreibsperre, Selbsttest der Netzwerk-Sperre (mit dem echten Hook), Abschalten des CVE-Abgleichs, Zusammenführen, Abstimmung über Kennungen und Schwere weiterer Meldungen, Obergrenzen, Diff-Modus mit Zeilenangaben, Auswahl und Überspringen der Schwerpunkte, Prüfplan (wann er kommt, Reihenfolge, unsichere Pfade), Vorschläge für den nächsten Lauf, SARIF, Sprache und Maskierung. Dazu kommen die Netzwerk-Sperre (der Hook wird wie von Claude Code mit JSON auf stdin gestartet) und die Eval-Fälle. Sie laufen in GitHub Actions unter Linux, Windows und macOS.
+Die Tests führen `workflow.js` mit nachgebauten Agents aus (keine echten Agents, keine Kosten) und prüfen Parallelität, Agent-Typen, Abbruch ohne Schreibsperre, Selbsttest der Netzwerk-Sperre (mit dem echten Hook), Abschalten des CVE-Abgleichs, Zusammenführen, Abstimmung über Kennungen und Schwere weiterer Meldungen, Obergrenzen, offene Funde bei ausgefallenen Gegenprüfern, Fehlergründe, Diff-Modus mit Zeilenangaben und gelöschten Dateien, Auswahl und Überspringen der Schwerpunkte, Prüfplan (wann er kommt, Reihenfolge, unsichere Pfade), Vorschläge für den nächsten Lauf, SARIF, Sprache und Maskierung. Dazu kommen die Netzwerk-Sperre (der Hook wird wie von Claude Code mit JSON auf stdin gestartet) und die Eval-Fälle. Sie laufen in GitHub Actions unter Linux, Windows und macOS.
 
 ## Lizenz
 

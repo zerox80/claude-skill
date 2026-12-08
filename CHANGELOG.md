@@ -1,5 +1,32 @@
 # Änderungen
 
+## 0.8.0
+
+### Offene Funde statt "verworfen"
+
+- Fielen Gegenprüfer aus (Agent übersprungen, API-Fehler, Budget erschöpft), landete jeder Fund mit weniger als 2 Ja-Stimmen bei den verworfenen. Fielen alle 3 Prüfer einer Gruppe aus, standen so bis zu 4 Funde mit 0/3 Stimmen und ohne Begründung als "verworfen" im Bericht. Jetzt ist ein Fund nur noch mit mindestens 2 Gegenstimmen verworfen. Hätten die fehlenden Stimmen ihn noch bestätigen können, steht er in `unvalidated` mit `reason: "Gegenprüfer ausgefallen"`, den bisherigen Stimmen und Begründungen.
+- Funde über der Obergrenze tragen `reason: "Obergrenze"`. Neu sind `stats.undecided` und `summary.counts.undecided`, in `nextSteps` die Art `offen`.
+- Weitere Meldungen, die mindestens 2 Prüfer eigenständig bestätigt haben, gehen auch bei offenen Hauptfunden nicht verloren (Bericht, SARIF, Gesamtbericht).
+
+### Fehlergründe und Fortsetzen
+
+- Neues Feld `failures`: jeder ausgefallene Agent mit Grund, dazu `stats.agentsFailed`. So ist im Bericht zu sehen, ob ein Budget erschöpft war oder ein Agent übersprungen wurde. Bisher stand der Grund nur im Log, und Agents ohne Ergebnis wurden gar nicht erwähnt.
+- Bricht ein Lauf ab oder bleiben Funde offen, bietet Claude an, ihn mit `resumeFromRunId` fortzusetzen. Fertige Agents kommen aus dem Cache, statt dass ein Lauf mit 20 und mehr Agents neu startet.
+
+### Diff-Modus: gelöschte Dateien
+
+- Ganz gelöschte Dateien (`git diff --diff-filter=D`) waren bisher unsichtbar, weil `--diff-filter=d` sie ausschließt. Ein Branch, der etwa `middleware.ts` löscht, nahm die Anmeldung für alle Routen weg, und kein Prüfer bekam das gezeigt. Jetzt übergibt Claude sie als `deleted`; die Prüfer suchen nach der Stelle, die dadurch ungeschützt ist. Funde in gelöschten Dateien tragen `diffLocation: "gelöschte Datei"`.
+- Ein Branch, der nur Dateien löscht, läuft jetzt im Diff-Modus statt gar nicht.
+
+### Kleinere Korrekturen
+
+- SARIF: `#` und `?` in Dateinamen werden kodiert. Bisher machte `encodeURI` daraus ein Fragment bzw. eine Query, und Code Scanning fand die Datei nicht.
+- Ein absoluter Pfad als Scope wird relativ zum Arbeitsverzeichnis weitergegeben, damit Prüfplan, Vorschläge und Diff-Abgleich ihn erkennen.
+
+### Tests
+
+- Tests für offene und verworfene Funde bei ausgefallenen Gegenprüfern, für `failures`, für gelöschte Dateien (mit und ohne geänderte Dateien, mit Obergrenze) und für SARIF-Pfade mit `#` und `?`. Der Diff-Fall prüft zusätzlich den neuen git-Befehl aus `SKILL.md`.
+
 ## 0.7.1
 
 ### Weniger doppelte Funde

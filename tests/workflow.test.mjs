@@ -370,11 +370,108 @@ test('ausgefallene Prüfer zählen als fehlende Stimmen', async () => {
   assert.equal(result.stats.validationAgentsFailed, 1)
 })
 
+test('Ausgefallene Gegenprüfer: offen statt verworfen, wenn die fehlenden Stimmen noch hätten bestätigen können', async () => {
+  // Nur reachability stimmt ab (Ja für F1, Nein für F2 und F3), die beiden anderen fallen aus:
+  // Mit 2 fehlenden Stimmen ist bei allen drei noch eine Bestätigung möglich, also offen.
+  const findings = [finding({ file: 'a.js' }), finding({ file: 'b.js', confidence: 8 }), finding({ file: 'c.js', confidence: 7 })]
+  const base = handler({ findingsByLens: { injection: findings }, vote: (v, id) => ({ isReal: id === 'F1' && v === 'reachability', severity: 'P0' }) })
+  const { result, logs } = await runWorkflow({}, call => {
+    if (call.label === 'validieren:impact:1') return null
+    if (call.label === 'validieren:mitigations:1') throw new Error('Budget erschöpft')
+    return base(call)
+  })
+  // Alle drei Funde liegen in Gruppe 1; reachability ist die einzige Stimme
+  assert.deepEqual(result.confirmed, [])
+  assert.deepEqual(result.rejected, [])
+  assert.deepEqual(result.unvalidated.map(f => [f.file, f.reason, f.votes, f.missingVotes]), [
+    ['a.js', 'Gegenprüfer ausgefallen', '1/3', 2],
+    ['b.js', 'Gegenprüfer ausgefallen', '0/3', 2],
+    ['c.js', 'Gegenprüfer ausgefallen', '0/3', 2],
+  ])
+  assert.equal(result.stats.undecided, 3)
+  assert.equal(result.summary.counts.undecided, 3)
+  assert.ok(logs.some(l => l.includes('3 offen')))
+  const step = result.nextSteps.find(s => s.kind === 'offen')
+  assert.match(step.reason, /3 Funde sind offen/)
+  assert.equal(step.command, '/security-audit:audit --nur injection')
+  // Fehlergründe stehen im Ergebnis (Reihenfolge je nachdem, welcher Agent zuerst fertig ist)
+  assert.deepEqual(result.failures.map(f => f.error).sort(), ['Budget erschöpft', 'kein Ergebnis (übersprungen oder abgebrochen)'])
+  assert.equal(result.stats.agentsFailed, 2)
+
+  // Mit zwei Nein-Stimmen ist ein Fund verworfen, auch wenn die dritte fehlt
+  const twoNo = await runWorkflow({}, call => (call.label === 'validieren:impact:1' ? null : handler({ findingsByLens: { injection: [finding()] }, vote: () => ({ isReal: false, severity: 'P2' }) })(call)))
+  assert.equal(twoNo.result.rejected.length, 1)
+  assert.equal(twoNo.result.rejected[0].missingVotes, 1)
+  assert.deepEqual(twoNo.result.unvalidated, [])
+
+  // 1 Ja, 1 Nein, 1 fehlt: offen
+  const split = await runWorkflow({}, call => (call.label === 'validieren:impact:1' ? null : handler({
+    findingsByLens: { injection: [finding()] },
+    vote: v => ({ isReal: v === 'reachability', severity: 'P0' }),
+  })(call)))
+  assert.deepEqual(split.result.unvalidated.map(f => [f.reason, f.votes, f.validatorNotes.length]), [['Gegenprüfer ausgefallen', '1/3', 2]])
+})
+
+test('Diff-Modus: gelöschte Dateien stehen in den Prompts, auch ohne geänderte Dateien', async () => {
+  const deleted = ['src/middleware.ts', 'src\\policies\\admin.js', 'src/middleware.ts', 42]
+  const { result, calls, logs } = await runWorkflow({ files: ['src/api.js'], deleted, baseRef: 'main' }, handler({
+    findingsByLens: { authz: [finding({ category: 'authz', file: 'src/middleware.ts', line: 0, title: 'Auth-Middleware gelöscht' })] },
+  }))
+  assert.equal(result.stats.deletedFiles, 2)
+  assert.ok(logs.some(l => l.includes('2 gelöschte Dateien')))
+  const reviewer = calls.find(c => c.label === 'prüfen:authz').prompt
+  assert.match(reviewer, /Gelöscht wurden diese 2 Dateien/)
+  assert.match(reviewer, /- src\/middleware\.ts\n- src\/policies\/admin\.js/)
+  assert.match(reviewer, /ob mit ihnen eine Absicherung weggefallen ist/)
+  const validator = calls.find(c => c.label.startsWith('validieren:')).prompt
+  assert.match(validator, /Gelöscht wurden diese 2 Dateien/)
+  assert.doesNotMatch(validator, /ob mit ihnen eine Absicherung weggefallen ist/)
+  assert.match(calls.find(c => c.label === 'erkunden').prompt, /Code, der sich auf die gelöschten Dateien bezog/)
+  assert.equal(result.confirmed[0].diffLocation, 'gelöschte Datei')
+
+  // Nur gelöschte Dateien: trotzdem Diff-Modus, kein Prüfplan, Befehle mit --diff
+  const only = await runWorkflow({ deleted: ['middleware.ts'], baseRef: 'main', plan: true }, handler({ scout: { ...SCOUT, codeFiles: 100, areas: [] } }))
+  assert.equal(only.result.mode, 'check')
+  assert.equal(only.result.stats.mode, 'diff')
+  assert.equal(only.result.stats.focusFiles, 0)
+  const prompt = only.calls.find(c => c.label === 'prüfen:injection').prompt
+  assert.match(prompt, /Es wurden nur Dateien gelöscht, keine geändert/)
+  assert.match(prompt, /- middleware\.ts/)
+  assert.match(prompt, /followUps: Bereiche außerhalb der geänderten Dateien/)
+
+  // Obergrenze für gelöschte Dateien
+  const many = await runWorkflow({ files: ['a.js'], deleted: Array.from({ length: 105 }, (_, i) => `old/${i}.js`) }, handler())
+  assert.equal(many.result.stats.deletedFiles, 100)
+  assert.equal(many.result.stats.deletedFilesDropped, 5)
+  assert.ok(many.logs.some(l => l.includes('105 gelöschte Dateien')))
+})
+
+test('Ausgefallene Agents stehen mit Grund in failures, auch die Erkundung', async () => {
+  const base = handler()
+  // Ein Fehler beim ersten Aufruf hieße "Agent-Typ fehlt" (Abbruch); hier ist der Typ schon bestätigt
+  const { result } = await runWorkflow({}, call => {
+    if (call.label === 'erkunden') return null
+    if (call.label === 'prüfen:xss') throw new Error('API-Fehler 529')
+    return base(call)
+  })
+  assert.deepEqual(result.failures, [
+    { label: 'Erkundung', error: 'kein Ergebnis (übersprungen oder abgebrochen)' },
+    { label: 'Prüfer XSS & clientseitige Injection', error: 'API-Fehler 529' },
+  ])
+  assert.equal(result.stats.agentsFailed, 2)
+  assert.deepEqual(result.gaps, ['XSS & clientseitige Injection'])
+  const clean = await runWorkflow({}, handler())
+  assert.deepEqual(clean.result.failures, [])
+  assert.equal(clean.result.stats.agentsFailed, 0)
+})
+
 test('Obergrenze: höchstens 48 Funde gegengeprüft, Rest ungeprüft', async () => {
   const many = Array.from({ length: 50 }, (_, i) => finding({ file: `f${String(i).padStart(2, '0')}.js` }))
   const { result, calls } = await runWorkflow({}, handler({ findingsByLens: { injection: many } }))
   assert.equal(result.stats.unvalidated, 2)
   assert.equal(result.unvalidated.length, 2)
+  assert.ok(result.unvalidated.every(f => f.reason === 'Obergrenze'))
+  assert.equal(result.stats.undecided, 0)
   assert.equal(calls.filter(c => c.label.startsWith('validieren:')).length, 36)
   assert.equal(result.confirmed.length, 48)
 })
@@ -624,6 +721,10 @@ test('SARIF: nur auf Wunsch, eine Regel je Kategorie und Schwere, Pfade als URI,
 
   const empty = await runWorkflow({ sarif: true }, handler())
   assert.deepEqual(empty.result.sarif.runs[0].results, [])
+
+  // # und ? gehören zum Dateinamen, nicht zu Fragment oder Query
+  const odd = await runWorkflow({ sarif: true }, handler({ findingsByLens: { injection: [finding({ file: 'src/c#/a?.js' })] } }))
+  assert.equal(odd.result.sarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri, 'src/c%23/a%3F.js')
 })
 
 test('VERSION im Workflow passt zu plugin.json', () => {
@@ -762,6 +863,6 @@ test('Kurzfassung für den Gesamtbericht: alle bestätigten Funde mit Zahlen', a
   const s = result.summary
   assert.equal(s.scope, 'src')
   assert.deepEqual(s.confirmed.map(f => [f.id, f.severity, f.file, f.line]), [['F1', 'P0', 'src/login.js', 10], ['F1.1', 'P0', 'src/login.js', 12]])
-  assert.deepEqual(s.counts, { P0: 2, P1: 0, rejected: 1, unvalidated: 0, lensesFailed: 0, lensesSkipped: 0 })
+  assert.deepEqual(s.counts, { P0: 2, P1: 0, rejected: 1, unvalidated: 0, undecided: 0, lensesFailed: 0, lensesSkipped: 0 })
   assert.equal(s.agentsStarted, result.stats.agentsStarted)
 })
