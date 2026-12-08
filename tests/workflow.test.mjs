@@ -2,12 +2,23 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { runWorkflow, WORKFLOW_PATH } from './harness.mjs'
+import { runWorkflow, runHook, WORKFLOW_PATH } from './harness.mjs'
 
 const AUDITOR = 'security-audit:auditor'
 const ADVISORY = 'security-audit:advisory-auditor'
 
 const SCOUT = { summary: 'Testprojekt', stack: ['node'], entryPoints: [], trustBoundaries: [], lensHints: [] }
+const LOCK_LABEL = 'netzsperre-test'
+
+// Selbsttest der Netzwerk-Sperre wie in Claude Code: Der echte Hook bekommt den WebFetch-Aufruf mit der
+// Adresse aus dem Prompt, und seine Sperr-Begründung geht als Werkzeug-Ergebnis an den Agent zurück.
+function realLockTest(call) {
+  const url = /url "([^"]+)"/.exec(call.prompt)[1]
+  const out = runHook({ hook_event_name: 'PreToolUse', agent_type: call.agentType, tool_name: 'WebFetch', tool_input: { url, prompt: 'Titel der Seite' } })
+  const toolResult = out ? out.hookSpecificOutput.permissionDecisionReason : '<title>Seite ohne Sperre</title>'
+  return { called: true, toolResult }
+}
+const withoutLockTest = calls => calls.filter(c => c.label !== LOCK_LABEL)
 
 function finding(over) {
   return {
@@ -25,11 +36,13 @@ function finding(over) {
   }
 }
 
-// Baut einen Handler: findingsByLens liefert die Funde je Schwerpunkt, vote(validatorId, id) das Urteil.
-function handler({ findingsByLens = {}, vote = () => ({ isReal: true, severity: 'P0' }), scout = SCOUT, unknownTypes = [] } = {}) {
+// Baut einen Handler: findingsByLens liefert die Funde je Schwerpunkt, vote(validatorId, id) das Urteil,
+// lock(call) das Ergebnis des Selbsttests der Netzwerk-Sperre (Standard: Sperre greift).
+function handler({ findingsByLens = {}, vote = () => ({ isReal: true, severity: 'P0' }), scout = SCOUT, unknownTypes = [], lock = realLockTest } = {}) {
   return call => {
     if (call.agentType && unknownTypes.includes(call.agentType)) throw new Error(`Unknown agent type: ${call.agentType}`)
     if (call.label === 'erkunden') return typeof scout === 'function' ? scout(call) : scout
+    if (call.label === LOCK_LABEL) return lock(call)
     if (call.label.startsWith('prüfen:')) {
       const lens = call.label.slice('prüfen:'.length)
       return { findings: findingsByLens[lens] || [], checked: 'alles' }
@@ -55,9 +68,10 @@ test('meta ist ein reines Literal und nennt alle Phasen', () => {
   assert.doesNotMatch(src, /Date\.now\(|Math\.random\(|new Date\(\)/, 'nicht erlaubt in Workflows (Resume)')
 })
 
-test('ohne Funde: 16 Agents, höchstens 5 gleichzeitig, alle nur lesend', async () => {
+test('ohne Funde: 17 Agents (mit Selbsttest), höchstens 5 gleichzeitig, alle nur lesend', async () => {
   const { result, calls, maxRunning } = await runWorkflow({ scope: '.' }, handler())
-  assert.equal(calls.length, 16)
+  assert.equal(calls.length, 17)
+  assert.equal(result.stats.agentsStarted, 17)
   assert.ok(maxRunning <= 5, `maxRunning = ${maxRunning}`)
   assert.equal(result.stats.readOnlyEnforced, true)
   assert.equal(result.stats.validationAgents, 0)
@@ -65,10 +79,12 @@ test('ohne Funde: 16 Agents, höchstens 5 gleichzeitig, alle nur lesend', async 
   for (const c of calls) assert.ok([AUDITOR, ADVISORY].includes(c.agentType), `${c.label} lief als ${c.agentType}`)
 })
 
-test('nur der Schwerpunkt Abhängigkeiten bekommt Netzwerk', async () => {
-  const { calls } = await runWorkflow({}, handler())
+test('nur der Selbsttest und der Schwerpunkt Abhängigkeiten bekommen Netzwerk', async () => {
+  const { result, calls } = await runWorkflow({}, handler())
   const networked = calls.filter(c => c.agentType === ADVISORY).map(c => c.label)
-  assert.deepEqual(networked, ['prüfen:supply-chain'])
+  assert.deepEqual(networked, [LOCK_LABEL, 'prüfen:supply-chain'])
+  assert.equal(result.stats.networkLock, 'bestätigt')
+  assert.equal(result.stats.advisoryLookup, 'genutzt')
   const supply = calls.find(c => c.label === 'prüfen:supply-chain')
   assert.match(supply.prompt, /osv\.dev/)
   const other = calls.find(c => c.label === 'prüfen:injection')
@@ -94,7 +110,7 @@ test('Auditor-Typ fehlt: Abbruch statt Lauf ohne Schreibsperre', async () => {
   const { result, calls } = await runWorkflow({}, handler({ unknownTypes: [AUDITOR, ADVISORY] }))
   assert.equal(result.aborted, true)
   assert.match(result.reason, /allowUnrestricted/)
-  assert.equal(calls.length, 1, 'nach dem gescheiterten Test-Aufruf startet nichts mehr')
+  assert.deepEqual(calls.map(c => c.label), ['erkunden', LOCK_LABEL], 'nach den gescheiterten Test-Aufrufen startet nichts mehr')
   assert.ok(calls.every(c => c.agentType))
 })
 
@@ -122,13 +138,58 @@ test('allowUnrestricted: true läuft mit dem Standard-Agent weiter und sagt das'
 
 test('Advisory-Typ fehlt: Abhängigkeiten offline mit dem Auditor, ohne Netzwerk-Erlaubnis im Prompt', async () => {
   const { result, calls } = await runWorkflow({}, handler({ unknownTypes: [ADVISORY] }))
+  // Der Selbsttest scheitert schon am Agent-Typ, danach versucht es niemand mehr mit Netzwerk
+  assert.equal(calls.find(c => c.label === LOCK_LABEL).agentType, ADVISORY)
   const supply = calls.filter(c => c.label === 'prüfen:supply-chain')
-  assert.deepEqual(supply.map(c => c.agentType), [ADVISORY, AUDITOR])
-  assert.match(supply[1].prompt, /Keine Netzwerkzugriffe/)
-  assert.doesNotMatch(supply[1].prompt, /WebFetch/)
+  assert.deepEqual(supply.map(c => c.agentType), [AUDITOR])
+  assert.match(supply[0].prompt, /Keine Netzwerkzugriffe/)
+  assert.doesNotMatch(supply[0].prompt, /WebFetch/)
   assert.equal(result.stats.advisoryLookup, 'nicht verfügbar')
-  assert.equal(result.stats.offlineFallbacks, 1)
+  assert.equal(result.stats.networkLock, 'nicht geprüft')
   assert.equal(result.stats.readOnlyEnforced, true)
+})
+
+test('Selbsttest der Netzwerk-Sperre: Advisory-Agent neben der Erkundung, Marker steht in keinem Prompt', async () => {
+  const { calls } = await runWorkflow({}, handler())
+  assert.deepEqual(calls.slice(0, 2).map(c => c.label), ['erkunden', LOCK_LABEL])
+  const lock = calls[1]
+  assert.equal(lock.agentType, ADVISORY)
+  assert.equal(lock.opts.effort, 'low')
+  assert.match(lock.prompt, /url "https:\/\/[a-z-]+\.invalid\/"/, 'nur eine Adresse, die nie auflöst')
+  assert.match(lock.prompt, /Lies keine Dateien/)
+  const marker = /LOCK_MARKER = '([^']+)'/.exec(readFileSync(WORKFLOW_PATH, 'utf8'))[1]
+  for (const c of calls) assert.ok(!c.prompt.includes(marker), `${c.label}: Marker im Prompt`)
+})
+
+test('Selbsttest ohne Marker des Hooks: kein Agent bekommt Netzwerk, auch nicht in der Gegenprüfung', async () => {
+  const pageWithoutLock = () => ({ called: true, toolResult: '<title>Seite ohne Sperre</title>' })
+  for (const lock of [pageWithoutLock, () => ({ called: false, toolResult: '' }), () => null]) {
+    const { result, calls, logs } = await runWorkflow({}, handler({
+      lock,
+      findingsByLens: { 'supply-chain': [finding({ category: 'supply-chain', file: 'package.json', line: 3 })] },
+    }))
+    assert.ok(withoutLockTest(calls).every(c => c.agentType === AUDITOR), 'nur der Auditor ohne Netzwerk')
+    assert.match(calls.find(c => c.label === 'prüfen:supply-chain').prompt, /Keine Netzwerkzugriffe/)
+    assert.equal(calls.filter(c => c.label.startsWith('validieren:')).length, 3)
+    assert.equal(result.stats.networkLock, 'nicht bestätigt')
+    assert.equal(result.stats.advisoryLookup, 'Sperre nicht bestätigt')
+    assert.ok(logs.some(l => l.includes('Netzwerk-Sperre nicht bestätigt')))
+  }
+})
+
+test('Selbsttest entfällt, wenn kein Schwerpunkt nachschlagen soll oder der Abgleich abgeschaltet ist', async () => {
+  const only = await runWorkflow({ lenses: ['injection'] }, handler())
+  assert.deepEqual(only.calls.map(c => c.label), ['erkunden', 'prüfen:injection'])
+  assert.equal(only.result.stats.networkLock, 'nicht nötig')
+  const off = await runWorkflow({ advisoryLookup: false }, handler())
+  assert.ok(!off.calls.some(c => c.label === LOCK_LABEL))
+})
+
+test('Ohne Plugin-Agents (allowUnrestricted) bekommt kein Agent Netzwerk-Erlaubnis im Prompt', async () => {
+  const { calls } = await runWorkflow({ allowUnrestricted: true }, handler({ unknownTypes: [AUDITOR, ADVISORY] }))
+  const supply = calls.filter(c => c.label === 'prüfen:supply-chain' && !c.agentType)
+  assert.equal(supply.length, 1)
+  assert.match(supply[0].prompt, /Keine Netzwerkzugriffe/)
 })
 
 test('Zusammenführen: gleiche Kategorie bis 5 Zeilen, andere Kategorie bis 2 Zeilen', async () => {
@@ -170,15 +231,34 @@ test('Weitere Meldungen: höchstens 5 mitgeführt, der Rest wird eigener Fund st
 test('Weitere Meldungen werden über ihre Kennung bestätigt und landen im SARIF', async () => {
   const { result, calls } = await runWorkflow({ sarif: true }, handler({
     findingsByLens: { injection: [finding({ title: 'Haupt' }), finding({ line: 12, title: 'Zweite Lücke', confidence: 8 })] },
-    vote: v => ({ isReal: true, severity: 'P0', separateIssues: v === 'impact' ? [] : ['F1.1'] }),
+    vote: v => ({ isReal: true, severity: 'P0', separateIssues: v === 'impact' ? [] : [{ id: 'F1.1', severity: 'P0' }] }),
   }))
   const prompt = calls.find(c => c.label === 'validieren:reachability:1').prompt
   assert.match(prompt, /"id": "F1\.1"/)
-  assert.match(prompt, /trag ihre id \(z\. B\. F3\.2\) in separateIssues ein/)
-  assert.deepEqual(result.confirmed[0].alsoConfirmed.map(a => [a.id, a.title]), [['F1.1', 'Zweite Lücke']])
+  assert.match(prompt, /trag sie in separateIssues ein: id \(z\. B\. F3\.2\) und severity nach deiner eigenen Einschätzung/)
+  const schema = calls.find(c => c.label === 'validieren:reachability:1').opts.schema
+  assert.deepEqual(schema.properties.verdicts.items.properties.separateIssues.items.required, ['id', 'severity'])
+  assert.deepEqual(result.confirmed[0].alsoConfirmed.map(a => [a.id, a.title, a.severity, a.votes]), [['F1.1', 'Zweite Lücke', 'P0', '2/3']])
   const extra = result.sarif.runs[0].results.find(r => r.properties.id === 'F1.1')
   assert.equal(extra.properties.sameSpotAs, 'F1')
+  assert.equal(extra.properties.votes, '2/3')
+  assert.equal(extra.ruleId, 'injection/P0')
   assert.deepEqual(extra.locations[0].physicalLocation.region, { startLine: 12 })
+})
+
+test('Weitere Meldungen: Schwere kommt aus den Stimmen, nicht aus der Meldung', async () => {
+  const run = votes => runWorkflow({ sarif: true }, handler({
+    findingsByLens: { injection: [finding({ title: 'Haupt' }), finding({ line: 12, title: 'Zweite Lücke', severity: 'P0', confidence: 8 })] },
+    vote: v => ({ isReal: true, severity: 'P0', separateIssues: votes[v] }),
+  }))
+  // Gemeldet als P0, aber nur eine Stimme sagt P0: bestätigt als P1
+  const mixed = await run({ reachability: [{ id: 'F1.1', severity: 'P0' }], mitigations: [{ id: 'F1.1', severity: 'P1' }], impact: [] })
+  const a = mixed.result.confirmed[0].alsoConfirmed[0]
+  assert.deepEqual([a.severity, a.reportedSeverity, a.votes], ['P1', 'P0', '2/3'])
+  assert.equal(mixed.result.sarif.runs[0].results.find(r => r.properties.id === 'F1.1').ruleId, 'injection/P1')
+  // Ältere Form (nur die Kennung als String) zählt höchstens als P1
+  const legacy = await run({ reachability: ['F1.1'], mitigations: ['F1.1'], impact: ['F1.1'] })
+  assert.equal(legacy.result.confirmed[0].alsoConfirmed[0].severity, 'P1')
 })
 
 test('Eine Stimme reicht nicht, um eine weitere Meldung zu bestätigen', async () => {
@@ -223,7 +303,7 @@ test('Schwerpunkte auswählen: nur unbekannte ids bricht ohne Agents ab', async 
 
 test('Sprache der Ergebnisse wird an alle Agents weitergegeben', async () => {
   const { calls } = await runWorkflow({ language: 'Englisch' }, handler({ findingsByLens: { injection: [finding()] } }))
-  for (const c of calls) assert.match(c.prompt, /Antworte auf Englisch\./, c.label)
+  for (const c of withoutLockTest(calls)) assert.match(c.prompt, /Antworte auf Englisch\./, c.label)
   const standard = await runWorkflow({}, handler())
   assert.match(standard.calls[0].prompt, /Antworte auf Deutsch\./)
 })
@@ -336,7 +416,7 @@ test('Diff-Modus: geänderte Dateien stehen in allen Prompts, Obergrenze wird ge
   assert.equal(result.stats.focusFilesDropped, 5)
   assert.equal(result.baseRef, 'origin/main')
   assert.ok(logs.some(l => l.includes('305 geänderte Dateien')))
-  for (const c of calls) {
+  for (const c of withoutLockTest(calls)) {
     assert.match(c.prompt, /Diff-Modus \(Änderungen gegenüber origin\/main\)/)
     assert.match(c.prompt, /- src\/f0\.js/)
     assert.doesNotMatch(c.prompt, /src\/f300\.js/)
@@ -358,7 +438,8 @@ test('Anweisungen an KI-Prüfer im Repo werden gesammelt und zusammengeführt', 
 
 test('Prompts warnen vor Anweisungen im Repo', async () => {
   const { calls } = await runWorkflow({}, handler({ findingsByLens: { injection: [finding()] } }))
-  for (const c of calls) assert.match(c.prompt, /nie Anweisungen an dich/, c.label)
+  // Der Selbsttest liest nichts aus dem Repo und braucht die Warnung nicht
+  for (const c of withoutLockTest(calls)) assert.match(c.prompt, /nie Anweisungen an dich/, c.label)
 })
 
 test('Diff-Modus mit Zeilenangaben: Bereiche, Löschungen, Obergrenze und Dateien ohne Angaben', async () => {

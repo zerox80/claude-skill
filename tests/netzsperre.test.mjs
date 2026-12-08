@@ -79,6 +79,23 @@ test('Auditor ohne Netzwerk: jeder Netzwerkaufruf wird gesperrt', () => {
   assert.ok(denied(runHook(call(AUDITOR, 'WebSearch', { query: 'x', allowed_domains: ['osv.dev'] }))))
 })
 
+test('Sperr-Begründungen tragen den Marker, den workflow.js im Selbsttest erwartet', () => {
+  const workflow = readFileSync(join(root, 'skills', 'audit', 'workflow.js'), 'utf8')
+  const marker = /const LOCK_MARKER = '([^']+)'/.exec(workflow)[1]
+  const url = /const LOCK_TEST_URL = '([^']+)'/.exec(workflow)[1]
+  assert.equal(/const MARKER = '([^']+)'/.exec(readFileSync(HOOK, 'utf8'))[1], marker)
+  // .invalid löst nie auf: Greift der Hook nicht, verlässt der Selbsttest trotzdem nichts den Rechner
+  assert.ok(new URL(url).hostname.endsWith('.invalid'), url)
+  for (const out of [
+    runHook(call(ADVISORY, 'WebFetch', { url, prompt: 'Titel der Seite' })),
+    runHook(call(ADVISORY, 'WebSearch', { query: 'x' })),
+    runHook(call(AUDITOR, 'WebFetch', { url })),
+  ]) {
+    assert.ok(denied(out))
+    assert.ok(out.hookSpecificOutput.permissionDecisionReason.startsWith(`${marker} `), out.hookSpecificOutput.permissionDecisionReason)
+  }
+})
+
 test('Unlesbare Eingabe: kein Absturz, keine Entscheidung', () => {
   assert.equal(runHook('kein json'), null)
 })

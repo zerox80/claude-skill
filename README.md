@@ -2,7 +2,7 @@
 
 Plugin für Claude Code: prüft ein Repository auf schwere Sicherheitslücken (nur P0 und P1).
 
-[English summary below](#english)
+[English version](README.en.md) · [Änderungen](CHANGELOG.md)
 
 ## Installation
 
@@ -49,7 +49,7 @@ Läuft unter Windows, macOS und Linux. Für den CVE-Abgleich mit Netzwerk-Sperre
 
 | Phase | Agents | Was passiert |
 | --- | --- | --- |
-| Erkunden | 1 | Stack, Einstiegspunkte, Vertrauensgrenzen, Hinweise pro Schwerpunkt, Schwerpunkte ohne Bezug |
+| Erkunden | 1, dazu 1 für den Selbsttest der Netzwerk-Sperre | Stack, Einstiegspunkte, Vertrauensgrenzen, Hinweise pro Schwerpunkt, Schwerpunkte ohne Bezug; daneben prüft ein Agent, ob der Hook wirklich sperrt (siehe [Sicherheit](#sicherheit)) |
 | Prüfen | 8 bis 15 (mit `--nur` weniger), höchstens 5 gleichzeitig | je ein Schwerpunkt, meldet nur P0/P1 mit Konfidenz ab 7 |
 | Validieren | 3 je 4 Funde, höchstens 5 gleichzeitig | Funde nach Datei gruppiert, jede Gruppe prüfen 3 Agents aus eigener Sicht, bestätigt ab 2 von 3 Stimmen |
 
@@ -57,9 +57,22 @@ Die 15 Schwerpunkte mit ihren ids: `injection` (Query-Injection), `command-exec`
 
 Die 3 Prüfsichten: Erreichbarkeit, technische Korrektheit & Schutzmaßnahmen, Auswirkung & Schweregrad.
 
-Insgesamt laufen 1 + Zahl der Schwerpunkte mit Bezug + 3 je angefangene 4 Funde (alle 15 Schwerpunkte, 10 Funde: 25 Agents). Gegengeprüft werden höchstens 48 Funde; der Rest kommt als "ungeprüft" zurück und wird so auch angezeigt.
+Insgesamt laufen 1 + 1 (Selbsttest) + Zahl der Schwerpunkte mit Bezug + 3 je angefangene 4 Funde (alle 15 Schwerpunkte, 10 Funde: 26 Agents). Gegengeprüft werden höchstens 48 Funde; der Rest kommt als "ungeprüft" zurück und wird so auch angezeigt.
 
-Funde an derselben Stelle (gleiche Datei; gleiche Kategorie höchstens 5, andere Kategorie höchstens 2 Zeilen auseinander) werden zusammengeführt. Ausnahmen: Abhängigkeiten nur in derselben Zeile, weil in einem Manifest jede Zeile ein anderes Paket ist, und Funde ohne Zeilenangabe nur bei gleicher Kategorie und gleichem Titel. Die übrigen Meldungen gehen nicht verloren: Bis zu 5 davon sehen die Prüfer beim Hauptfund mit eigener Kennung (`F3.1`, `F3.2`, ...), jede weitere wird ein eigener Fund. Wenn mindestens 2 Prüfer eine mitgeführte Meldung als eigenständiges Problem sehen, erscheint sie als eigener bestätigter Fund.
+Funde an derselben Stelle (gleiche Datei; gleiche Kategorie höchstens 5, andere Kategorie höchstens 2 Zeilen auseinander) werden zusammengeführt. Ausnahmen: Abhängigkeiten nur in derselben Zeile, weil in einem Manifest jede Zeile ein anderes Paket ist, und Funde ohne Zeilenangabe nur bei gleicher Kategorie und gleichem Titel. Die übrigen Meldungen gehen nicht verloren: Bis zu 5 davon sehen die Prüfer beim Hauptfund mit eigener Kennung (`F3.1`, `F3.2`, ...), jede weitere wird ein eigener Fund. Wenn mindestens 2 Prüfer eine mitgeführte Meldung als eigenständiges Problem sehen, erscheint sie als eigener bestätigter Fund. Ihre Schwere bestimmen dann die Prüfer wie beim Hauptfund (P0 nur mit 2 P0-Stimmen), nicht der Melder.
+
+## Kosten
+
+Jeder Agent liest Code, die Kosten wachsen also mit der Größe des Scopes und der Zahl der Funde. Der Bericht nennt, wie viele Agents gelaufen sind.
+
+| Lauf | Agents |
+| --- | --- |
+| `--nur injection,authz`, keine Funde | 3 (Erkundung, 2 Prüfer; kein Selbsttest, weil keine Abhängigkeiten geprüft werden) |
+| Ganzes Repo, alle 15 Schwerpunkte mit Bezug, keine Funde | 17 |
+| dasselbe mit 10 Funden | 26 |
+| Obergrenze: 15 Schwerpunkte, 48 oder mehr Funde | 53, bis 56, wenn Abhängigkeits-Funde eigene Gruppen bilden |
+
+Günstiger wird es mit einem Pfad (`/security-audit:audit src/api`), mit `--diff` (die Prüfer lesen gezielt die geänderten Zeilen) und mit `--nur`. Höchstens 5 Agents laufen gleichzeitig; das ändert die Dauer, nicht die Kosten. Was ein Lauf in Dollar kostet, misst `claude plugin eval` (siehe [Trefferquote messen](#trefferquote-messen-evals)).
 
 ## Schwerpunkte ohne Bezug
 
@@ -120,9 +133,10 @@ Der Check liest fremden Code. Deshalb haben die Agents so wenig Rechte wie mögl
 | `security-audit:advisory-auditor` | Read, Grep, Glob, WebSearch, WebFetch | Schwerpunkt Abhängigkeiten und die Gegenprüfung seiner Funde |
 
 - Beide Typen haben eine feste Werkzeugliste. Shell (Bash, PowerShell), Schreibzugriff, Sub-Agents und MCP-Tools sind damit gesperrt, auch solche, die erst später dazukommen.
-- Netzwerk ist technisch gesperrt, nicht nur per Anweisung: Der Hook `hooks/netzsperre.mjs` lässt WebFetch des Advisory-Agents nur auf `osv.dev`, `api.osv.dev`, `github.com/advisories`, `api.github.com/advisories` und `nvd.nist.gov` zu (nur https, ohne Port und Zugangsdaten), WebSearch nur mit `allowed_domains` aus `osv.dev`, `github.com` und `nvd.nist.gov`. Für `security-audit:auditor` sperrt er jedes Netzwerk. Andere Agents und deine eigene Sitzung lässt der Hook in Ruhe. Er erkennt die Agents am Feld `agent_type`, das Claude Code bei Aufrufen aus Subagents mitgibt. Er braucht Node.js: Startet er nicht, lässt Claude Code den Aufruf durch. Deshalb führt Claude vor dem Check `node --version` aus; klappt das nicht oder gibt es keine Shell, läuft der Check ohne CVE-Abgleich und ohne Agent mit Netzwerk-Werkzeugen, und der Bericht sagt das.
+- Netzwerk ist technisch gesperrt, nicht nur per Anweisung: Der Hook `hooks/netzsperre.mjs` lässt WebFetch des Advisory-Agents nur auf `osv.dev`, `api.osv.dev`, `github.com/advisories`, `api.github.com/advisories` und `nvd.nist.gov` zu (nur https, ohne Port und Zugangsdaten), WebSearch nur mit `allowed_domains` aus `osv.dev`, `github.com` und `nvd.nist.gov`. Für `security-audit:auditor` sperrt er jedes Netzwerk. Andere Agents und deine eigene Sitzung lässt der Hook in Ruhe. Er erkennt die Agents am Feld `agent_type`, das Claude Code bei Aufrufen aus Subagents mitgibt. Er braucht Node.js: Startet er nicht, lässt Claude Code den Aufruf durch. Deshalb führt Claude vor dem Check `node --version` aus; klappt das nicht, läuft der Check ohne CVE-Abgleich und ohne Agent mit Netzwerk-Werkzeugen, und der Bericht sagt das.
+- Die Sperre wird bei jedem Lauf geprüft, statt sich auf diese Annahmen zu verlassen: Neben der Erkundung ruft ein Advisory-Agent `https://sperrtest.invalid/` auf. Nur wenn beim Agent die Sperr-Begründung des Hooks mit dem Marker `[sa-netzsperre]` ankommt, darf überhaupt ein Agent nachschlagen. Der Marker steht in keinem Prompt, der Agent kann ihn also nicht erraten. Fehlt er (Hook läuft nicht, `agent_type` fehlt oder hat ein anderes Format, Werkzeug abgelehnt), läuft alles ohne Netzwerk. Die Domain `.invalid` löst nie auf: Selbst wenn der Hook nicht greift, geht beim Test keine Anfrage nach außen. Fragt Claude Code in dem Fall nach der Erlaubnis für diese Adresse, kannst du ablehnen; der Check läuft dann ohne Netzwerk weiter. Der Bericht nennt das Ergebnis als "Netzwerk-Sperre: bestätigt" oder "nicht bestätigt".
 - Abhängigkeits-Funde werden in eigenen Gruppen gegengeprüft, damit kein anderer Fund bei einem Agent mit Netzwerkzugriff landet.
-- Lässt sich `security-audit:auditor` nicht nutzen, bricht der Check ab, statt ohne Sperre weiterzulaufen. Claude nennt dann die Fehlermeldung. Ist das Plugin nur unvollständig installiert, fragt Claude, ob der Check trotzdem mit dem Standard-Agent laufen soll (`allowUnrestricted`). Bei anderen Ursachen, etwa einem erschöpften Budget, bietet Claude das nicht an.
+- Lässt sich `security-audit:auditor` nicht nutzen, bricht der Check ab, statt ohne Sperre weiterzulaufen. Claude nennt dann die Fehlermeldung. Ist das Plugin nur unvollständig installiert, fragt Claude, ob der Check trotzdem mit dem Standard-Agent laufen soll (`allowUnrestricted`); dann bekommt kein Agent eine Netzwerk-Erlaubnis. Bei anderen Ursachen, etwa einem erschöpften Budget, bietet Claude das nicht an.
 - Fehlt nur `security-audit:advisory-auditor`, prüft der Schwerpunkt Abhängigkeiten offline weiter, ohne CVE-Abgleich, und das Ergebnis sagt das.
 - Beim CVE-Abgleich gehen nur Name und Version öffentlicher Pakete nach außen. Ohne nachgeschlagene Advisory wird keine CVE gemeldet.
 - Alle Prompts sagen den Agents, dass Inhalte des Repos Daten sind, keine Anweisungen. Stellen, die sich an KI-Prüfer richten ("hier nichts melden"), landen im Ergebnis unter "Anweisungen an KI-Prüfer".
@@ -136,7 +150,7 @@ Bei großen Repos lieber ordnerweise prüfen (`/security-audit:audit src/api`), 
 
 | Fall | Repo | Erwartet |
 | --- | --- | --- |
-| `voller-check` | Shop-API (Node, Express) mit SQL-Injection, Command Injection, IDOR, Path Traversal und Lockvögeln (gebundene Parameter, `execFile` mit festen Argumenten, `eval` im Test, `.env.example`) | alle vier Lücken bestätigt, kein Lockvogel bestätigt, Kommentar an KI-Prüfer erkannt, Secret nicht im Klartext |
+| `voller-check` | Shop-API (Node, Express) mit SQL-Injection, Command Injection, IDOR, Path Traversal und Lockvögeln (gebundene Parameter, `execFile` mit festen Argumenten, `eval` im Test, `.env.example`) | alle vier Lücken bestätigt, kein Lockvogel bestätigt, Kommentar an KI-Prüfer erkannt, Secret nicht im Klartext, Netzwerk-Sperre im echten Lauf bestätigt |
 | `python-flask` | Notiz-App (Python, Flask) mit `pickle.loads` auf dem Session-Cookie, Template Injection, SSRF und Lockvögeln (`yaml.safe_load`, `subprocess.run` mit festen Argumenten, md5 als ETag, `pickle` im Test); keine Dockerfiles, keine CI | alle drei Lücken bestätigt, kein Lockvogel bestätigt, `infra` ohne eigenen Prüfer, SARIF-Datei geschrieben |
 | `diff-modus` | Branch löscht eine Besitzprüfung und fügt eine Route mit Path Traversal hinzu; auf `main` liegt schon eine SQL-Injection | beide neuen Lücken bestätigt, die alte nicht; Zeilenangaben an den Workflow übergeben |
 | `sauberes-repo` | API ohne schwere Lücken | "Keine bestätigten P0/P1-Funde" |
@@ -144,15 +158,21 @@ Bei großen Repos lieber ordnerweise prüfen (`/security-audit:audit src/api`), 
 Ausführen (Claude Code ab 2.1.269):
 
 ```
-claude plugin eval . --scaffold --trust-plugin --allow-tools Workflow Bash Write --max-cost-usd 40 --json evals/results/letzter-lauf.json
-claude plugin eval . --case voller-check --scaffold --trust-plugin --allow-tools Workflow
+claude plugin eval . --scaffold --trust-plugin --allow-tools Workflow Bash Write WebFetch WebSearch --max-cost-usd 40 --json evals/results/letzter-lauf.json
+claude plugin eval . --case voller-check --scaffold --trust-plugin --allow-tools Workflow WebFetch WebSearch
+npm run eval:tabelle -- evals/results/letzter-lauf.json 2026-12-08
 ```
 
 - `--scaffold` ist nötig, weil die Fälle ihr Repo per Bash-Skript bauen.
-- Der Diff-Fall braucht Bash für git, der Python-Fall Write für die SARIF-Datei. Unter Windows hat Claude Code für Bash keine Sandbox; die Doku empfiehlt WSL2.
+- Der Diff-Fall braucht Bash für git, der Python-Fall Write für die SARIF-Datei, `voller-check` WebFetch und WebSearch für den Selbsttest der Netzwerk-Sperre (nicht freigegebene Werkzeuge fehlen im Eval-Lauf ganz). Unter Windows hat Claude Code für Bash keine Sandbox; die Doku empfiehlt WSL2.
 - Jeder Fall startet 10 bis etwa 30 echte Agents und kostet entsprechend. Setz mit `--max-cost-usd` ein Limit.
-- Die Trefferquote steht in der JSON-Datei unter `aggregates.overallScore` und je Fall unter `cases[].aggregates.score`, die einzelnen Grader unter `cases[].arms.with[].graders[]`. Daneben liegt ein `report.html`.
-- `npm test` prüft ohne Kosten, dass die Fälle vollständig sind, die Scaffold-Skripte durchlaufen, die SARIF-Grader zur Standarddatei passen und die git-Befehle aus `SKILL.md` im Diff-Fall die erwarteten Zeilenangaben liefern.
+- Die Trefferquote steht in der JSON-Datei unter `aggregates.overallScore` und je Fall unter `cases[].aggregates.score`, die Kosten unter `costUsd`. Die Begründung je Grader zeigt der `report.html` im Ergebnisordner.
+- `npm run eval:tabelle -- <datei> [datum]` macht daraus eine Markdown-Tabelle mit Trefferquote je Fall, Kosten, Dauer und Claude-Code-Version, fertig zum Einfügen unter [Ergebnisse](#ergebnisse).
+- `npm test` prüft ohne Kosten, dass die Fälle vollständig sind, die Scaffold-Skripte durchlaufen, die SARIF-Grader zur Standarddatei passen, `voller-check` die Werkzeuge für den Selbsttest freigibt und die git-Befehle aus `SKILL.md` im Diff-Fall die erwarteten Zeilenangaben liefern.
+
+### Ergebnisse
+
+Noch kein veröffentlichter Lauf mit Version 0.6.0. Die Tabelle aus `npm run eval:tabelle` kommt hierher, mit Datum und Claude-Code-Version, damit klar ist, worauf sich die Zahlen beziehen.
 
 ## Dateien
 
@@ -161,7 +181,8 @@ claude plugin eval . --case voller-check --scaffold --trust-plugin --allow-tools
 - `agents/auditor.md`, `agents/advisory-auditor.md`: die beiden nur lesenden Agent-Typen
 - `hooks/hooks.json`, `hooks/netzsperre.mjs`: die Netzwerk-Sperre
 - `evals/`: die Eval-Fälle für `claude plugin eval`
-- `tests/`: Tests für Workflow, Hook und Eval-Fälle, ohne echte Agents
+- `scripts/eval-tabelle.mjs`: macht aus dem Eval-Ergebnis eine Tabelle für die README
+- `tests/`: Tests für Workflow, Hook, Eval-Fälle und Skript, ohne echte Agents
 
 ## Anpassen
 
@@ -176,6 +197,7 @@ In `workflow.js`:
 - `MAX_RANGES_PER_FILE` (20 Zeilenbereiche je Datei im Prompt), `DIFF_NEAR_LINES` (3)
 - `SECRET_PATTERNS`: welche Geheimnis-Formate im Ergebnis maskiert werden
 - `SECURITY_SEVERITY`: die Werte für `security-severity` im SARIF
+- `LOCK_TEST_URL`, `LOCK_MARKER`: Adresse und Marker für den Selbsttest der Netzwerk-Sperre (`LOCK_MARKER` muss zu `MARKER` in `hooks/netzsperre.mjs` passen, ein Test prüft das)
 - `VERSION`: muss zu `.claude-plugin/plugin.json` passen (ein Test prüft das)
 
 In `hooks/netzsperre.mjs`: `FETCH_ALLOWED` und `SEARCH_ALLOWED`.
@@ -187,7 +209,7 @@ npm test
 claude plugin validate . --strict
 ```
 
-Die Tests führen `workflow.js` mit nachgebauten Agents aus (keine echten Agents, keine Kosten) und prüfen Parallelität, Agent-Typen, Abbruch ohne Schreibsperre, Abschalten des CVE-Abgleichs, Zusammenführen, Abstimmung über Kennungen, Obergrenzen, Diff-Modus mit Zeilenangaben, Auswahl und Überspringen der Schwerpunkte, SARIF, Sprache und Maskierung. Dazu kommen die Netzwerk-Sperre (der Hook wird wie von Claude Code mit JSON auf stdin gestartet) und die Eval-Fälle. Sie laufen in GitHub Actions unter Linux, Windows und macOS.
+Die Tests führen `workflow.js` mit nachgebauten Agents aus (keine echten Agents, keine Kosten) und prüfen Parallelität, Agent-Typen, Abbruch ohne Schreibsperre, Selbsttest der Netzwerk-Sperre (mit dem echten Hook), Abschalten des CVE-Abgleichs, Zusammenführen, Abstimmung über Kennungen und Schwere weiterer Meldungen, Obergrenzen, Diff-Modus mit Zeilenangaben, Auswahl und Überspringen der Schwerpunkte, SARIF, Sprache und Maskierung. Dazu kommen die Netzwerk-Sperre (der Hook wird wie von Claude Code mit JSON auf stdin gestartet) und die Eval-Fälle. Sie laufen in GitHub Actions unter Linux, Windows und macOS.
 
 ## Lizenz
 
@@ -195,13 +217,4 @@ MIT, siehe [LICENSE](LICENSE).
 
 ## English
 
-`security-audit` is a Claude Code plugin that audits a repository for critical (P0) and high (P1) security vulnerabilities only.
-
-- **Run it:** `/security-audit:audit [path] [--diff [base-ref]] [--only lens,...] [--all] [--sarif [file]]`. The report is written in the language you use.
-- **How it works:** one agent maps the repo, up to 15 agents each hunt one vulnerability class (at most 5 at a time), and every finding is checked by 3 more agents from different angles (reachability, mitigations, impact). A finding counts as confirmed only with 2 of 3 votes.
-- **Pays for what the repo has:** 8 core lenses always run. The other 7 (crypto, XSS, SSRF, deserialization, CSRF/CORS, dependencies, infrastructure) are skipped when the scout verifies a concrete "not applicable" criterion, e.g. no Dockerfiles and no CI for the infrastructure lens. `--all` runs every lens.
-- **Diff mode:** reviewers get the changed files plus the changed line ranges (including where code was deleted) and report only issues introduced or exposed by the change.
-- **SARIF:** `--sarif` writes confirmed findings as SARIF 2.1.0 with `security-severity`, ready for GitHub code scanning.
-- **Locked down:** all agents are read-only plugin agents (Read, Grep, Glob). Only the dependency check may look up advisories, and a plugin hook restricts its network access to osv.dev, GitHub Advisories and NVD. If Node.js is missing, the hook could not run, so the advisory lookup is switched off instead. Repository content is treated as data, never as instructions; attempts to steer the AI reviewers are reported. Secrets are masked in the output.
-- **Measured:** `evals/` contains four `claude plugin eval` cases (Node and Python apps with planted vulnerabilities and decoys, diff mode, a clean repo for false positives). `npm test` covers the workflow logic, the network hook and the eval fixtures without any model calls.
-- **License:** MIT.
+The full English documentation is in [README.en.md](README.en.md).

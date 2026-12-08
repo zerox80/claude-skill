@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "eval:tabelle": "node scripts/eval-tabelle.mjs"
   },
   "engines": {
     "node": ">=20"
