@@ -619,3 +619,137 @@ test('VERSION im Workflow passt zu plugin.json', () => {
   const plugin = JSON.parse(readFileSync(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8'))
   assert.equal(version, plugin.version)
 })
+
+// ---------------------------------------------------------------------------
+// Prüfplan und Vorschläge für den nächsten Lauf
+// ---------------------------------------------------------------------------
+
+const area = (path, risk = 'hoch', over = {}) => ({ path, title: path, why: `${path} nimmt Eingaben an`, risk, lenses: ['authz'], files: 10, ...over })
+const bigScout = (areas, codeFiles = 120) => ({ ...SCOUT, codeFiles, areas })
+
+test('Prüfplan automatisch: großes Repo mit mehreren Bereichen, nur Erkundung und Selbsttest laufen', async () => {
+  const scout = bigScout([area('web', 'niedrig'), area('services/payments'), area('services/admin', 'mittel'), area('scripts', 'niedrig')])
+  const { result, calls, logs } = await runWorkflow({}, handler({ scout }))
+  assert.equal(result.mode, 'plan')
+  assert.equal(result.planReason, 'automatisch')
+  assert.deepEqual(calls.map(c => c.label), ['erkunden', LOCK_LABEL])
+  // Nach Risiko, innerhalb einer Stufe in der Reihenfolge der Erkundung
+  assert.deepEqual(result.plan.map(a => [a.rank, a.path, a.risk]), [[1, 'services/payments', 'hoch'], [2, 'services/admin', 'mittel'], [3, 'web', 'niedrig'], [4, 'scripts', 'niedrig']])
+  assert.equal(result.plan[0].command, '/security-audit:audit services/payments')
+  assert.equal(result.fullRepoCommand, '/security-audit:audit --ganz')
+  assert.equal(result.codeFiles, 120)
+  assert.equal(result.stats.reviewers, 0)
+  assert.equal(result.stats.planAreas, 4)
+  assert.ok(logs.some(l => l.includes('zuerst services/payments')))
+  const scoutCall = calls[0]
+  assert.match(scoutCall.prompt, /areas: Teile den Scope in Bereiche/)
+  assert.deepEqual(scoutCall.opts.schema.required.slice(-2), ['codeFiles', 'areas'])
+})
+
+test('Prüfplan automatisch nur, wenn das Repo groß genug ist und sich teilen lässt', async () => {
+  for (const scout of [
+    bigScout([area('src'), area('lib')], 12),
+    bigScout([area('src')], 300),
+    { ...SCOUT, areas: [area('a'), area('b')] },
+  ]) {
+    const { result, calls, logs } = await runWorkflow({}, handler({ scout }))
+    assert.equal(result.mode, 'check')
+    assert.ok(calls.some(c => c.label === 'prüfen:injection'))
+    assert.ok(logs.some(l => l.startsWith('Kein Prüfplan nötig')))
+  }
+})
+
+test('Prüfplan: --plan erzwingt ihn ohne Selbsttest, --ganz, Pfad, Diff, --nur und --alle schalten ihn ab', async () => {
+  const scout = bigScout([area('services/payments'), area('web', 'niedrig')], 5)
+  const forced = await runWorkflow({ plan: true }, handler({ scout }))
+  assert.equal(forced.result.mode, 'plan')
+  assert.equal(forced.result.planReason, 'gewünscht')
+  assert.deepEqual(forced.calls.map(c => c.label), ['erkunden'])
+
+  for (const args of [{ plan: false }, { scope: 'services' }, { files: ['a.js'] }, { files: ['a.js'], plan: true }, { lenses: ['injection'] }, { allLenses: true }]) {
+    const big = bigScout([area('services/payments'), area('services/admin')])
+    const { result, calls } = await runWorkflow(args, handler({ scout: big }))
+    assert.equal(result.mode, 'check', JSON.stringify(args))
+    assert.doesNotMatch(calls[0].prompt, /areas: Teile den Scope/, JSON.stringify(args))
+  }
+})
+
+test('Prüfplan: unsichere Pfade aus der Erkundung werden verworfen, gültige bereinigt und begrenzt', async () => {
+  const bad = ['../etc', '/abs/pfad', 'C:/windows', '--alle', 'src --nur x', 'a/../b', 'src;rm -rf', 'src/$(x)', '.', '', 42]
+  const good = ['./services/api/', 'mein ordner', 'apps\\web']
+  const many = Array.from({ length: 10 }, (_, i) => area(`pkg${i}`, 'niedrig'))
+  // services/api kommt doppelt: der zweite Eintrag fällt weg
+  const scout = bigScout([...bad.map(p => area(p)), ...good.map(p => area(p, 'mittel')), area('services/api'), ...many])
+  const { result, logs } = await runWorkflow({ plan: true }, handler({ scout }))
+  assert.deepEqual(result.plan.slice(0, 3).map(a => a.path), ['services/api', 'mein ordner', 'apps/web'])
+  assert.equal(result.plan.length, 8)
+  assert.equal(result.plan[1].command, '/security-audit:audit "mein ordner"')
+  assert.equal(result.stats.planAreasDropped, bad.length + 5)
+  assert.ok(logs.some(l => l.includes('verworfen')))
+  for (const a of result.plan) assert.doesNotMatch(a.command, /\.\.|--alle|;|\$/)
+})
+
+test('Prüfplan mit Pfad: nur Bereiche darunter, der Pfad selbst ist kein Bereich', async () => {
+  const scout = bigScout([area('services'), area('services/payments'), area('web'), area('services/admin', 'mittel')])
+  const { result } = await runWorkflow({ plan: true, scope: 'services' }, handler({ scout }))
+  assert.deepEqual(result.plan.map(a => a.path), ['services/payments', 'services/admin'])
+  assert.equal(result.fullRepoCommand, '/security-audit:audit services --ganz')
+})
+
+test('Prüfplan: ohne Erkundung leerer Plan, ohne Auditor-Typ Abbruch', async () => {
+  const empty = await runWorkflow({ plan: true }, handler({ scout: () => null }))
+  assert.equal(empty.result.mode, 'plan')
+  assert.deepEqual(empty.result.plan, [])
+  const noType = await runWorkflow({ plan: true }, handler({ unknownTypes: [AUDITOR, ADVISORY] }))
+  assert.equal(noType.result.aborted, true)
+})
+
+test('Nächste Schritte: Bereiche, die mehrere Prüfer nennen, zuerst; nichts aus dem Scope', async () => {
+  const base = handler()
+  const follow = {
+    injection: [{ path: 'lib/db', reason: 'Query-Builder ohne Parameter' }, { path: 'services/payments/x.js', reason: 'im Scope' }],
+    authz: [{ path: './lib/db/', reason: 'Rollenprüfung fehlt vielleicht' }, { path: 'admin', reason: 'Admin-Routen' }, { path: '../geheim', reason: 'böse' }],
+  }
+  const { result, calls } = await runWorkflow({ scope: 'services/payments' }, call => {
+    const r = base(call)
+    const lens = call.label.startsWith('prüfen:') ? call.label.slice('prüfen:'.length) : null
+    return lens && follow[lens] ? { ...r, followUps: follow[lens] } : r
+  })
+  assert.match(calls.find(c => c.label === 'prüfen:injection').prompt, /followUps: Bereiche außerhalb des Scopes/)
+  assert.equal(result.mode, 'check')
+  assert.deepEqual(result.nextSteps.map(s => [s.kind, s.path, s.reportedBy]), [['bereich', 'lib/db', ['injection', 'authz']], ['bereich', 'admin', ['authz']]])
+  assert.equal(result.nextSteps[0].command, '/security-audit:audit lib/db')
+  assert.equal(result.nextSteps[0].reason, 'Query-Builder ohne Parameter')
+})
+
+test('Nächste Schritte: ganzes Repo fragt nicht nach followUps; ausgefallene und ungeprüfte werden vorgeschlagen', async () => {
+  const many = Array.from({ length: 50 }, (_, i) => finding({ file: `f${String(i).padStart(2, '0')}.js` }))
+  const base = handler({ findingsByLens: { injection: many } })
+  const { result, calls } = await runWorkflow({ plan: false }, call => (call.label === 'prüfen:xss' ? null : base(call)))
+  assert.doesNotMatch(calls.find(c => c.label === 'prüfen:injection').prompt, /followUps:/)
+  assert.deepEqual(result.nextSteps.map(s => [s.kind, s.command]), [
+    ['ausgefallen', '/security-audit:audit --nur xss'],
+    ['ungeprüft', '/security-audit:audit --nur injection'],
+  ])
+  const diff = await runWorkflow({ files: ['a.js'], baseRef: 'origin/main', scope: 'src' }, call => (call.label === 'prüfen:authz' ? null : handler()(call)))
+  assert.equal(diff.result.nextSteps[0].command, '/security-audit:audit src --diff origin/main --nur authz')
+  const evilRef = await runWorkflow({ files: ['a.js'], baseRef: '--output=/tmp/x' }, call => (call.label === 'prüfen:authz' ? null : handler()(call)))
+  assert.equal(evilRef.result.nextSteps[0].command, '/security-audit:audit --diff --nur authz')
+  const clean = await runWorkflow({ plan: false }, handler())
+  assert.deepEqual(clean.result.nextSteps, [])
+})
+
+test('Kurzfassung für den Gesamtbericht: alle bestätigten Funde mit Zahlen', async () => {
+  const { result } = await runWorkflow({ scope: 'src' }, handler({
+    findingsByLens: {
+      injection: [finding({ title: 'Haupt' }), finding({ line: 12, title: 'Zweite Lücke', confidence: 8 })],
+      authz: [finding({ category: 'authz', file: 'src/b.js', line: 3, title: 'IDOR', confidence: 8 })],
+    },
+    vote: (v, id) => ({ isReal: id !== 'F2', severity: 'P0', separateIssues: v === 'impact' ? [] : [{ id: 'F1.1', severity: 'P0' }] }),
+  }))
+  const s = result.summary
+  assert.equal(s.scope, 'src')
+  assert.deepEqual(s.confirmed.map(f => [f.id, f.severity, f.file, f.line]), [['F1', 'P0', 'src/login.js', 10], ['F1.1', 'P0', 'src/login.js', 12]])
+  assert.deepEqual(s.counts, { P0: 2, P1: 0, rejected: 1, unvalidated: 0, lensesFailed: 0, lensesSkipped: 0 })
+  assert.equal(s.agentsStarted, result.stats.agentsStarted)
+})

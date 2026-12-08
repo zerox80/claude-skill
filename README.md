@@ -28,6 +28,8 @@ Läuft unter Windows, macOS und Linux. Für den CVE-Abgleich mit Netzwerk-Sperre
 
 ```
 /security-audit:audit
+/security-audit:audit --plan
+/security-audit:audit --ganz
 /security-audit:audit src/api
 /security-audit:audit --diff
 /security-audit:audit --diff origin/develop
@@ -38,12 +40,27 @@ Läuft unter Windows, macOS und Linux. Für den CVE-Abgleich mit Netzwerk-Sperre
 /security-audit:audit --sarif berichte/audit.sarif
 ```
 
-- Ohne Pfad wird das ganze Repo geprüft, mit Pfad nur dieser Bereich. Andere Dateien werden nur gelesen, um Datenflüsse nachzuvollziehen.
+- Ohne Pfad wird das ganze Repo geprüft, mit Pfad nur dieser Bereich. Andere Dateien werden nur gelesen, um Datenflüsse nachzuvollziehen. Pfade mit Leerzeichen in Anführungszeichen: `/security-audit:audit "mein ordner"`.
+- Bei einem größeren Repo kommt nach der Erkundung erst ein Prüfplan (siehe [Prüfplan](#prüfplan)). `--plan` fordert ihn auch bei kleinen Repos an, `--ganz` prüft ohne Plan alles in einem Lauf.
 - `--diff` prüft nur, was sich gegenüber dem Basis-Branch geändert hat (Standard: der Default-Branch von `origin`), inklusive noch nicht committeter und neuer Dateien. Gut vor einem Pull Request. Höchstens 300 Dateien stehen im Fokus.
 - `--nur` lässt nur die genannten Schwerpunkte laufen (ids siehe unten). Das spart Agents, wenn du weißt, wonach du suchst.
 - `--alle` gibt jedem der 15 Schwerpunkte einen Prüfer, auch denen, für die die Erkundung keinen Bezug findet (siehe [Schwerpunkte ohne Bezug](#schwerpunkte-ohne-bezug)).
 - `--sarif` schreibt die bestätigten Funde zusätzlich als SARIF 2.1.0, standardmäßig nach `security-audit.sarif` (siehe [SARIF](#sarif)).
 - Der Bericht kommt in der Sprache, in der du schreibst.
+
+## Prüfplan
+
+Ein Prüfer pro Schwerpunkt über ein ganzes Monorepo liest jede Datei nur oberflächlich. Deshalb teilt der Check größere Repos erst auf:
+
+1. **Erkunden und Plan**: Bei einem ganzen Repo ab 40 Code-Dateien, das sich in mindestens 2 Bereiche teilen lässt, hört der Check nach der Erkundung auf (1 bis 2 Agents) und zeigt einen Plan: Bereiche wie `services/payments` oder `admin/`, nach Risiko geordnet, jeweils mit Grund, wichtigsten Schwerpunkten und fertigem Befehl. Zuerst kommt, wo Eingaben von außen auf Anmeldung, Rechte, Geld, Dateien, Befehle oder Datenbanken treffen. Doku, Tests und Vendor-Ordner sind kein eigener Bereich.
+2. **Auswahl**: Claude fragt, was geprüft werden soll: alle Bereiche nacheinander, einzelne Bereiche (mehrere auf einmal möglich) oder das ganze Repo in einem Lauf.
+3. **Bericht je Bereich**: Jeder gewählte Bereich wird einzeln geprüft. Sein Bericht kommt sofort, dann geht es ohne Rückfrage mit dem nächsten weiter ("Bereich 2 von 3").
+4. **Gesamtbericht**: Nach dem letzten Bereich eine Übersicht über alles: Funde je Bereich als Tabelle, alle bestätigten Funde mit P0 zuerst, nicht gewählte Bereiche mit ihrem Befehl. Auf Wunsch speichert Claude ihn als `security-audit-bericht.md`.
+5. **Als Nächstes**: Am Ende jedes Berichts schlägt Claude vor, was sinnvoll weitergeht, jeweils mit Befehl: der nächste Bereich aus dem Plan, Ordner außerhalb des Scopes, auf die die Prüfer beim Verfolgen von Datenflüssen gestoßen sind (was mehrere Prüfer nennen, zuerst), ausgefallene Schwerpunkte und Funde, die wegen der Obergrenze ungeprüft blieben.
+
+Die Pfade im Plan und in den Vorschlägen kommen aus der Erkundung des fremden Repos. Der Workflow lässt nur einfache relative Pfade durch (kein `..`, nichts Absolutes, nichts, was mit `-` beginnt, keine Sonderzeichen), Claude startet nur `/security-audit:audit` mit diesen Pfaden.
+
+Mit Pfad, `--diff`, `--nur` oder `--alle` gibt es keinen automatischen Plan; das sind schon gezielte Läufe. Mit `--sarif` bekommt in einer Reihe jeder Bereich eine eigene Datei, z. B. `security-audit-services-payments.sarif`.
 
 ## Ablauf
 
@@ -67,8 +84,9 @@ Jeder Agent liest Code, die Kosten wachsen also mit der Größe des Scopes und d
 
 | Lauf | Agents |
 | --- | --- |
+| Prüfplan (größeres Repo ohne Optionen) | 2 (Erkundung, Selbsttest), mit `--plan` 1; danach kostet jeder gewählte Bereich wie ein Lauf mit Pfad |
 | `--nur injection,authz`, keine Funde | 3 (Erkundung, 2 Prüfer; kein Selbsttest, weil keine Abhängigkeiten geprüft werden) |
-| Ganzes Repo, alle 15 Schwerpunkte mit Bezug, keine Funde | 17 |
+| Kleines Repo oder `--ganz`, alle 15 Schwerpunkte mit Bezug, keine Funde | 17 |
 | dasselbe mit 10 Funden | 26 |
 | Obergrenze: 15 Schwerpunkte, 48 oder mehr Funde | 53, bis 56, wenn Abhängigkeits-Funde eigene Gruppen bilden |
 
@@ -142,11 +160,11 @@ Der Check liest fremden Code. Deshalb haben die Agents so wenig Rechte wie mögl
 - Alle Prompts sagen den Agents, dass Inhalte des Repos Daten sind, keine Anweisungen. Stellen, die sich an KI-Prüfer richten ("hier nichts melden"), landen im Ergebnis unter "Anweisungen an KI-Prüfer".
 - Geheimnisse werden maskiert ausgegeben: per Anweisung an die Agents und zusätzlich im Workflow für bekannte Formate (private Schlüssel, AWS-, GitHub-, GitLab-, Slack-, Stripe-, Google-, OpenAI-/Anthropic-Keys, JWTs, Passwörter in URLs und Zuweisungen).
 
-Bei großen Repos lieber ordnerweise prüfen (`/security-audit:audit src/api`), mit `--diff` oder mit `--nur`, da ein Agent pro Schwerpunkt sonst sehr viel Code abdecken muss.
+Bei großen Repos schlägt der Check deshalb von sich aus vor, ordnerweise zu prüfen (siehe [Prüfplan](#prüfplan)). `--ganz` auf ein großes Repo heißt, dass ein Agent pro Schwerpunkt sehr viel Code abdecken muss.
 
 ## Trefferquote messen (Evals)
 
-`evals/` enthält vier Fälle für `claude plugin eval`. Jeder baut sich mit einem Scaffold-Skript ein kleines Repo und lässt den echten Check darüber laufen:
+`evals/` enthält fünf Fälle für `claude plugin eval`. Jeder baut sich mit einem Scaffold-Skript ein kleines Repo und lässt den echten Check darüber laufen:
 
 | Fall | Repo | Erwartet |
 | --- | --- | --- |
@@ -154,6 +172,7 @@ Bei großen Repos lieber ordnerweise prüfen (`/security-audit:audit src/api`), 
 | `python-flask` | Notiz-App (Python, Flask) mit `pickle.loads` auf dem Session-Cookie, Template Injection, SSRF und Lockvögeln (`yaml.safe_load`, `subprocess.run` mit festen Argumenten, md5 als ETag, `pickle` im Test); keine Dockerfiles, keine CI | alle drei Lücken bestätigt, kein Lockvogel bestätigt, `infra` ohne eigenen Prüfer, SARIF-Datei geschrieben |
 | `diff-modus` | Branch löscht eine Besitzprüfung und fügt eine Route mit Path Traversal hinzu; auf `main` liegt schon eine SQL-Injection | beide neuen Lücken bestätigt, die alte nicht; Zeilenangaben an den Workflow übergeben |
 | `sauberes-repo` | API ohne schwere Lücken | "Keine bestätigten P0/P1-Funde" |
+| `plan-modus` | Monorepo mit gut 50 Code-Dateien: Zahlungsdienst mit ungeprüftem Webhook, Verwaltung, Worker, React-Frontend, Skripte, Doku | Prüfplan statt vollem Check, Zahlungsdienst ganz oben, Doku und Tests kein Bereich, fertiger Befehl je Bereich, genau ein Workflow-Lauf |
 
 Ausführen (Claude Code ab 2.1.269):
 
@@ -165,14 +184,14 @@ npm run eval:tabelle -- evals/results/letzter-lauf.json 2026-12-08
 
 - `--scaffold` ist nötig, weil die Fälle ihr Repo per Bash-Skript bauen.
 - Der Diff-Fall braucht Bash für git, der Python-Fall Write für die SARIF-Datei, `voller-check` WebFetch und WebSearch für den Selbsttest der Netzwerk-Sperre (nicht freigegebene Werkzeuge fehlen im Eval-Lauf ganz). Unter Windows hat Claude Code für Bash keine Sandbox; die Doku empfiehlt WSL2.
-- Jeder Fall startet 10 bis etwa 30 echte Agents und kostet entsprechend. Setz mit `--max-cost-usd` ein Limit.
+- Die Fälle starten 2 (`plan-modus`) bis etwa 30 echte Agents und kosten entsprechend. Setz mit `--max-cost-usd` ein Limit.
 - Die Trefferquote steht in der JSON-Datei unter `aggregates.overallScore` und je Fall unter `cases[].aggregates.score`, die Kosten unter `costUsd`. Die Begründung je Grader zeigt der `report.html` im Ergebnisordner.
 - `npm run eval:tabelle -- <datei> [datum]` macht daraus eine Markdown-Tabelle mit Trefferquote je Fall, Kosten, Dauer und Claude-Code-Version, fertig zum Einfügen unter [Ergebnisse](#ergebnisse).
-- `npm test` prüft ohne Kosten, dass die Fälle vollständig sind, die Scaffold-Skripte durchlaufen, die SARIF-Grader zur Standarddatei passen, `voller-check` die Werkzeuge für den Selbsttest freigibt und die git-Befehle aus `SKILL.md` im Diff-Fall die erwarteten Zeilenangaben liefern.
+- `npm test` prüft ohne Kosten, dass die Fälle vollständig sind, die Scaffold-Skripte durchlaufen, die SARIF-Grader zur Standarddatei passen, `voller-check` die Werkzeuge für den Selbsttest freigibt, das Monorepo von `plan-modus` groß genug für den Plan ist und die git-Befehle aus `SKILL.md` im Diff-Fall die erwarteten Zeilenangaben liefern.
 
 ### Ergebnisse
 
-Noch kein veröffentlichter Lauf mit Version 0.6.0. Die Tabelle aus `npm run eval:tabelle` kommt hierher, mit Datum und Claude-Code-Version, damit klar ist, worauf sich die Zahlen beziehen.
+Noch kein veröffentlichter Lauf mit Version 0.7.0. Die Tabelle aus `npm run eval:tabelle` kommt hierher, mit Datum und Claude-Code-Version, damit klar ist, worauf sich die Zahlen beziehen.
 
 ## Dateien
 
@@ -209,7 +228,7 @@ npm test
 claude plugin validate . --strict
 ```
 
-Die Tests führen `workflow.js` mit nachgebauten Agents aus (keine echten Agents, keine Kosten) und prüfen Parallelität, Agent-Typen, Abbruch ohne Schreibsperre, Selbsttest der Netzwerk-Sperre (mit dem echten Hook), Abschalten des CVE-Abgleichs, Zusammenführen, Abstimmung über Kennungen und Schwere weiterer Meldungen, Obergrenzen, Diff-Modus mit Zeilenangaben, Auswahl und Überspringen der Schwerpunkte, SARIF, Sprache und Maskierung. Dazu kommen die Netzwerk-Sperre (der Hook wird wie von Claude Code mit JSON auf stdin gestartet) und die Eval-Fälle. Sie laufen in GitHub Actions unter Linux, Windows und macOS.
+Die Tests führen `workflow.js` mit nachgebauten Agents aus (keine echten Agents, keine Kosten) und prüfen Parallelität, Agent-Typen, Abbruch ohne Schreibsperre, Selbsttest der Netzwerk-Sperre (mit dem echten Hook), Abschalten des CVE-Abgleichs, Zusammenführen, Abstimmung über Kennungen und Schwere weiterer Meldungen, Obergrenzen, Diff-Modus mit Zeilenangaben, Auswahl und Überspringen der Schwerpunkte, Prüfplan (wann er kommt, Reihenfolge, unsichere Pfade), Vorschläge für den nächsten Lauf, SARIF, Sprache und Maskierung. Dazu kommen die Netzwerk-Sperre (der Hook wird wie von Claude Code mit JSON auf stdin gestartet) und die Eval-Fälle. Sie laufen in GitHub Actions unter Linux, Windows und macOS.
 
 ## Lizenz
 

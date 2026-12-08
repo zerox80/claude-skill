@@ -49,8 +49,15 @@ const LOCK_MARKER = '[sa-netzsperre]'
 const RUN_ALL_LENSES = input.allLenses === true
 // SARIF 2.1.0 für Code Scanning, nur auf Wunsch
 const WANT_SARIF = input.sarif === true
+// Prüfplan: Für ein ganzes, größeres Repo schlägt die Erkundung Bereiche vor, die sich einzeln prüfen lassen,
+// und der Workflow hört nach der Erkundung auf. plan: true erzwingt das, plan: false schaltet es ab.
+// Automatisch nur ohne Pfad, Diff, --nur und --alle, ab PLAN_MIN_FILES Code-Dateien und mindestens 2 Bereichen.
+const PLAN_MIN_FILES = 40
+const MAX_PLAN_AREAS = 8
+// Vorschläge für den nächsten Lauf im Ergebnis
+const MAX_NEXT_STEPS = 5
 // Muss zu .claude-plugin/plugin.json passen (ein Test prüft das)
-const VERSION = '0.6.0'
+const VERSION = '0.7.0'
 const MIN_CONFIDENCE = 7
 const VOTES_NEEDED = 2
 // Gegenprüfung: Funde werden in Gruppen zu BATCH_SIZE aufgeteilt, jede Gruppe prüfen alle 3 Prüfer.
@@ -179,6 +186,11 @@ const UNKNOWN_LENSES = requestedLenses.filter(id => !LENS_IDS.includes(id))
 const LENSES = requestedLenses.length ? ALL_LENSES.filter(l => requestedLenses.includes(l.id)) : ALL_LENSES
 if (UNKNOWN_LENSES.length) log(`Unbekannte Schwerpunkte ignoriert: ${UNKNOWN_LENSES.join(', ')}`)
 if (LENSES.length < ALL_LENSES.length && LENSES.length) log(`Nur ${LENSES.length} von ${ALL_LENSES.length} Schwerpunkten: ${LENSES.map(l => l.id).join(', ')}`)
+// 'plan': nur Erkundung und Plan; 'auto': Plan, wenn das Repo groß genug ist, sonst normaler Check; 'aus': normaler Check
+const PLAN_MODE = input.plan === true && !FILES.length
+  ? 'plan'
+  : input.plan === false || SCOPE !== '.' || FILES.length || requestedLenses.length || RUN_ALL_LENSES ? 'aus' : 'auto'
+if (input.plan === true && FILES.length) log('Prüfplan im Diff-Modus nicht möglich, die Änderungen werden direkt geprüft.')
 // Nach der Erkundung: die Schwerpunkte, die wirklich einen Prüfer bekommen, und die ohne Bezug übersprungenen
 let activeLenses = LENSES
 let skippedLenses = []
@@ -292,6 +304,44 @@ const SCOUT_SCHEMA = {
   required: ['summary', 'stack', 'entryPoints', 'trustBoundaries', 'lensHints'],
 }
 
+// Erkundung mit Prüfplan: zusätzlich Zahl der Code-Dateien und die Bereiche, die sich einzeln prüfen lassen
+const PLAN_SCOUT_SCHEMA = {
+  ...SCOUT_SCHEMA,
+  properties: {
+    ...SCOUT_SCHEMA.properties,
+    codeFiles: { type: 'integer', minimum: 0, description: 'Zahl der Code-Dateien im Scope, mit Glob gezählt, ohne Tests, Doku, Vendor und generierten Code' },
+    areas: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Ordner oder Datei relativ zum Repo-Root' },
+          title: { type: 'string', description: 'Kurzer Name, z. B. "Zahlungs-API"' },
+          why: { type: 'string', description: 'Was dort von außen hereinkommt und warum es riskant ist, 1 bis 2 Sätze' },
+          risk: { type: 'string', enum: ['hoch', 'mittel', 'niedrig'] },
+          lenses: { type: 'array', items: { type: 'string', enum: LENS_IDS }, description: 'Die Schwerpunkte, die dort am meisten zählen' },
+          files: { type: 'integer', minimum: 0, description: 'Ungefähre Zahl der Code-Dateien' },
+        },
+        required: ['path', 'title', 'why', 'risk', 'lenses', 'files'],
+      },
+    },
+  },
+  required: [...SCOUT_SCHEMA.required, 'codeFiles', 'areas'],
+}
+
+const FOLLOW_UPS = {
+  type: 'array',
+  description: 'Bereiche außerhalb des Scopes, die einen eigenen Check verdienen. Leer lassen, wenn es keine gibt.',
+  items: {
+    type: 'object',
+    properties: {
+      path: { type: 'string', description: 'Ordner oder Datei relativ zum Repo-Root' },
+      reason: { type: 'string', description: 'Warum, in einem Satz' },
+    },
+    required: ['path', 'reason'],
+  },
+}
+
 const FINDINGS_SCHEMA = {
   type: 'object',
   properties: {
@@ -316,6 +366,7 @@ const FINDINGS_SCHEMA = {
     },
     checked: { type: 'string', description: 'Kurz: welche Bereiche und Dateien geprüft wurden' },
     injectionAttempts: INJECTION_ATTEMPTS,
+    followUps: FOLLOW_UPS,
   },
   required: ['findings', 'checked'],
 }
@@ -486,6 +537,34 @@ async function checkNetworkLock() {
 
 function normPath(p) {
   return String(p || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()
+}
+
+// Pfade aus Agent-Antworten (Plan, followUps) landen in Befehlen, die der Nutzer startet. Sie stammen aus
+// fremdem Code, deshalb nur einfache relative Pfade: keine absoluten Pfade, kein "..", nichts, was mit "-"
+// anfängt (sähe aus wie eine Option), nur Buchstaben, Ziffern, Leerzeichen und . _ - / @ +
+function safeRepoPath(p) {
+  if (typeof p !== 'string') return null
+  const s = p.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/\/+$/, '')
+  if (s === '.' || s === '') return s === '.' ? '.' : null
+  if (s.length > 200 || s.startsWith('/') || /^[A-Za-z]:/.test(s)) return null
+  if (/(^|[\s/])-/.test(s)) return null
+  if (s.split('/').some(seg => seg === '' || seg === '.' || seg === '..')) return null
+  if (!/^[\p{L}\p{N}._\-/ @+]+$/u.test(s)) return null
+  return s
+}
+
+const quoteArg = s => (/\s/.test(s) ? `"${s}"` : s)
+const auditCommand = (path, extra) => `/security-audit:audit${path && path !== '.' ? ` ${quoteArg(path)}` : ''}${extra ? ` ${extra}` : ''}`
+// Basis-Ref nur übernehmen, wenn er wie ein git-Ref aussieht
+const SAFE_BASE_REF = /^[\w./@^~-]{1,100}$/.test(BASE_REF) && !BASE_REF.startsWith('-') ? BASE_REF : ''
+// Der Befehl für den aktuellen Scope, z. B. um einzelne Schwerpunkte zu wiederholen
+const currentCommand = extra => auditCommand(SCOPE, [FILES.length ? `--diff${SAFE_BASE_REF ? ` ${SAFE_BASE_REF}` : ''}` : '', extra].filter(Boolean).join(' '))
+
+function insideScope(path) {
+  const key = normPath(path)
+  if (FILES.length) return FILE_KEYS.has(key)
+  const scopeKey = normPath(safeRepoPath(SCOPE) || SCOPE)
+  return scopeKey === '.' || key === scopeKey || key.startsWith(`${scopeKey}/`)
 }
 
 // Liest die gefilterte Ausgabe von "git diff -U0": je Datei die geänderten Zeilenbereiche (added)
@@ -717,15 +796,23 @@ Finde heraus:
 
 Schwerpunkte:
 ${LENSES.map(l => `- ${l.id}: ${l.name}${l.irrelevantIf ? `\n  Kein Bezug, wenn: ${l.irrelevantIf}` : ''}`).join('\n')}
-
+${PLAN_MODE === 'aus' ? '' : planInstructions}
 Halte dich kurz und konkret: Pfade statt Prosa. Antworte auf ${LANGUAGE}.`
 
-// Der Selbsttest der Netzwerk-Sperre läuft neben der Erkundung, nur wenn ein Schwerpunkt nachschlagen soll.
-// Gestartet wird in fester Reihenfolge (erst Erkundung, dann Selbsttest), damit ein Resume dieselbe Folge sieht.
-const needsLock = ADVISORY_LOOKUP && LENSES.some(l => l.advisoryLookup)
+const planInstructions = `
+Prüfplan (zusätzlich):
+6. codeFiles: Zähle mit Glob die Code-Dateien im Scope, ohne Tests, Doku, Beispiele, Vendor-Ordner und generierten Code.
+7. areas: Teile den Scope in Bereiche, die sich einzeln gut prüfen lassen: Ordner, bei Bedarf einzelne Dateien, z. B. je Dienst, je Anwendung oder je Schicht (API, Admin, Worker, Frontend). Für jeden Bereich path (relativ zum Repo-Root), title, why (was dort von außen hereinkommt und warum es riskant ist, 1 bis 2 Sätze), risk (hoch, mittel, niedrig), lenses (die Schwerpunkte, die dort am meisten zählen) und files (ungefähre Zahl der Code-Dateien).
+   Reihenfolge nach Risiko: zuerst, wo nicht vertrauenswürdige Eingaben auf Anmeldung, Rechte, Geld, Dateien, Befehle, Datenbanken oder Geheimnisse treffen; zuletzt, was nur intern läuft. Höchstens ${MAX_PLAN_AREAS} Bereiche. Doku, Tests, Beispiele, Vendor-Ordner und generierter Code sind kein eigener Bereich. Ist das Projekt klein oder nicht sinnvoll teilbar, gib nur einen Bereich an.
+`
+
+// Der Selbsttest der Netzwerk-Sperre läuft neben der Erkundung, nur wenn ein Schwerpunkt nachschlagen soll und
+// der Lauf nicht ausdrücklich nur den Plan liefert. Gestartet wird in fester Reihenfolge (erst Erkundung, dann
+// Selbsttest), damit ein Resume dieselbe Folge sieht.
+const needsLock = ADVISORY_LOOKUP && PLAN_MODE !== 'plan' && LENSES.some(l => l.advisoryLookup)
 const [scout, lockResult] = await Promise.all([
   // medium statt low: Die Erkundung entscheidet auch, welche Schwerpunkte keinen eigenen Prüfer brauchen.
-  runAgent(scoutPrompt, { label: 'erkunden', phase: 'Erkunden', schema: SCOUT_SCHEMA, effort: 'medium' }, false).catch(() => null),
+  runAgent(scoutPrompt, { label: 'erkunden', phase: 'Erkunden', schema: PLAN_MODE === 'aus' ? SCOUT_SCHEMA : PLAN_SCOUT_SCHEMA, effort: 'medium' }, false).catch(() => null),
   needsLock ? checkNetworkLock().catch(() => 'nicht geprüft') : Promise.resolve('nicht nötig'),
 ])
 networkLock = lockResult
@@ -738,6 +825,63 @@ const map = scout || { summary: '(Erkundung ausgefallen)', stack: [], entryPoint
 if (!scout) log('Die Erkundung ist ausgefallen. Die Prüfer erkunden das Repo selbst.')
 else log(`Repo erkundet: ${(map.stack || []).slice(0, 6).join(', ') || 'Stack unklar'}`)
 if (scout) collectInjectionAttempts(scout.injectionAttempts, 'erkunden')
+
+// Prüfplan: Bereiche säubern, nach Risiko ordnen und entscheiden, ob der Workflow hier aufhört
+const RISK_RANK = { hoch: 0, mittel: 1, niedrig: 2 }
+function cleanAreas(list) {
+  const seen = new Set()
+  const out = []
+  let dropped = 0
+  for (const a of Array.isArray(list) ? list : []) {
+    const path = safeRepoPath(a && a.path)
+    // Der ganze Scope ist kein Bereich: dafür gibt es fullRepoCommand
+    if (!path || path === '.' || !insideScope(path) || normPath(path) === normPath(SCOPE)) {
+      dropped++
+      continue
+    }
+    if (seen.has(normPath(path))) continue
+    seen.add(normPath(path))
+    out.push({
+      path,
+      title: String(a.title || path).slice(0, 120),
+      why: String(a.why || '').slice(0, 400),
+      risk: Object.prototype.hasOwnProperty.call(RISK_RANK, a.risk) ? a.risk : 'mittel',
+      lenses: (Array.isArray(a.lenses) ? a.lenses : []).filter(id => LENS_IDS.includes(id)),
+      files: Number.isInteger(a.files) && a.files >= 0 ? a.files : null,
+    })
+  }
+  // Nach Risiko, innerhalb einer Stufe in der Reihenfolge der Erkundung
+  const ranked = out
+    .map((a, i) => ({ a, i }))
+    .sort((x, y) => RISK_RANK[x.a.risk] - RISK_RANK[y.a.risk] || x.i - y.i)
+    .map(x => x.a)
+  dropped += Math.max(0, ranked.length - MAX_PLAN_AREAS)
+  return { areas: ranked.slice(0, MAX_PLAN_AREAS).map((a, i) => ({ rank: i + 1, ...a, command: auditCommand(a.path) })), dropped }
+}
+
+if (PLAN_MODE !== 'aus') {
+  const { areas, dropped } = scout ? cleanAreas(scout.areas) : { areas: [], dropped: 0 }
+  const codeFiles = scout && Number.isInteger(scout.codeFiles) ? scout.codeFiles : null
+  const stopForPlan = PLAN_MODE === 'plan' || (areas.length >= 2 && codeFiles !== null && codeFiles >= PLAN_MIN_FILES)
+  if (stopForPlan) {
+    log(areas.length
+      ? `Prüfplan mit ${areas.length} Bereichen, zuerst ${areas[0].path}. Geprüft wird erst nach Auswahl.`
+      : 'Kein Prüfplan: Die Erkundung hat keine Bereiche geliefert.')
+    if (dropped) log(`${dropped} vorgeschlagene Bereiche verworfen (ungültiger Pfad, außerhalb des Scopes oder über der Obergrenze).`)
+    return deepMask({
+      mode: 'plan',
+      planReason: PLAN_MODE === 'plan' ? 'gewünscht' : 'automatisch',
+      scope: SCOPE,
+      repo: { summary: map.summary, stack: map.stack || [] },
+      codeFiles,
+      plan: areas,
+      fullRepoCommand: auditCommand(SCOPE, '--ganz'),
+      injectionAttempts,
+      stats: stats({ reviewers: 0, lenses: [], planAreas: areas.length, planAreasDropped: dropped }),
+    })
+  }
+  if (PLAN_MODE === 'auto') log(`Kein Prüfplan nötig (${codeFiles === null ? 'Größe unbekannt' : `${codeFiles} Code-Dateien`}, ${areas.length} Bereiche): das ganze Repo wird geprüft.`)
+}
 
 // Übersprungen wird ein Schwerpunkt nur, wenn alles davon zutrifft: Er hat ein irrelevantIf-Kriterium,
 // die Erkundung lief, sie meldet relevant: false ohne Pfade, er wurde nicht mit --nur ausdrücklich gewählt,
@@ -769,6 +913,11 @@ ${bullets(map.trustBoundaries)}`
 
 phase('Prüfen')
 log(`${activeLenses.length} Prüfer starten, höchstens ${MAX_PARALLEL} gleichzeitig.`)
+
+// Nur bei einem Teil des Repos (Pfad oder Diff): Bereiche außerhalb, die einen eigenen Lauf verdienen
+const followUpRule = SCOPE !== '.' || FILES.length
+  ? `\n- followUps: Bereiche außerhalb ${FILES.length ? 'der geänderten Dateien' : 'des Scopes'} (Ordner oder Datei, Pfad relativ zum Repo-Root), in die du beim Verfolgen von Datenflüssen geschaut hast und die einen eigenen Check verdienen, mit einem Satz Grund. Was dort nicht mit deinem Auftrag zusammenhängt, meldest du nicht als Fund, sondern nennst es hier. Sonst leer.`
+  : ''
 
 function reviewerPrompt(lens, network) {
   const hint = (map.lensHints || []).find(h => h && h.lensId === lens.id)
@@ -808,7 +957,7 @@ Regeln für jeden Fund:
 - evidence: kurzer Codeauszug, höchstens 10 Zeilen.
 - confidence: 1 bis 10; alles unter ${MIN_CONFIDENCE} nicht melden.
 - Findest du nebenbei etwas Schweres außerhalb deines Schwerpunkts, melde es mit der passenden category.${skippedText}
-- Keine Funde sind ein gültiges Ergebnis. Lieber nichts melden als raten.
+- Keine Funde sind ein gültiges Ergebnis. Lieber nichts melden als raten.${followUpRule}
 
 Antworte auf ${LANGUAGE}.`
 }
@@ -1136,7 +1285,73 @@ function buildSarif() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Vorschläge für den nächsten Lauf: Bereiche, auf die die Prüfer gestoßen sind, ausgefallene Schwerpunkte
+// und Funde, die wegen der Obergrenze ungeprüft blieben. Jeder Vorschlag hat einen fertigen Befehl.
+// ---------------------------------------------------------------------------
+
+function buildNextSteps() {
+  const steps = []
+  const byPath = new Map()
+  reviews.forEach((r, i) => {
+    if (!followUpRule || !r) return
+    for (const u of r.followUps || []) {
+      const path = safeRepoPath(u && u.path)
+      if (!path || path === '.' || insideScope(path)) continue
+      const key = normPath(path)
+      const entry = byPath.get(key) || { path, reason: String((u && u.reason) || '').slice(0, 300), reportedBy: [] }
+      if (!entry.reportedBy.includes(activeLenses[i].id)) entry.reportedBy.push(activeLenses[i].id)
+      byPath.set(key, entry)
+    }
+  })
+  // Was mehrere Prüfer unabhängig nennen, zuerst
+  const areas = [...byPath.values()].sort((a, b) => b.reportedBy.length - a.reportedBy.length)
+  for (const a of areas.slice(0, 3)) {
+    steps.push({ kind: 'bereich', path: a.path, reason: a.reason, reportedBy: a.reportedBy, command: auditCommand(a.path) })
+  }
+  if (failedLenses.length) {
+    const ids = failedLenses.map(l => l.id)
+    steps.push({ kind: 'ausgefallen', reason: `Diese Schwerpunkte sind ausgefallen und nicht geprüft: ${ids.join(', ')}.`, command: currentCommand(`--nur ${ids.join(',')}`) })
+  }
+  if (unvalidated.length) {
+    const categories = [...new Set(unvalidated.map(f => f.category).filter(c => LENS_IDS.includes(c)))]
+    steps.push({
+      kind: 'ungeprüft',
+      reason: `${unvalidated.length} Funde wurden wegen der Obergrenze von ${MAX_VALIDATED} nicht gegengeprüft. Ein Lauf nur mit ihren Schwerpunkten prüft sie gegen.`,
+      command: currentCommand(categories.length ? `--nur ${categories.join(',')}` : ''),
+    })
+  }
+  return steps.slice(0, MAX_NEXT_STEPS)
+}
+
+// Kurzfassung für den Gesamtbericht, wenn mehrere Bereiche nacheinander geprüft werden: alle bestätigten
+// Funde (auch eigenständig bestätigte weitere Meldungen) mit Ort, dazu die Zahlen.
+function buildSummary() {
+  const list = [
+    ...confirmed.map(f => ({ id: f.id, severity: f.severity, title: f.title, category: f.category, file: f.file, line: f.line })),
+    ...[...confirmed, ...rejected].flatMap(f => (f.alsoConfirmed || []).map(a => ({
+      id: a.id, severity: a.severity, title: a.title, category: a.category, file: f.file, line: a.line,
+    }))),
+  ].sort((a, b) => severityRank(a.severity) - severityRank(b.severity))
+  return {
+    scope: SCOPE,
+    baseRef: BASE_REF || undefined,
+    confirmed: list,
+    counts: {
+      P0: list.filter(f => f.severity === 'P0').length,
+      P1: list.filter(f => f.severity === 'P1').length,
+      rejected: rejected.length,
+      unvalidated: unvalidated.length,
+      lensesFailed: failedLenses.length,
+      lensesSkipped: skippedLenses.length,
+    },
+    agentsStarted,
+    networkLock,
+  }
+}
+
 return deepMask({
+  mode: 'check',
   scope: SCOPE,
   baseRef: BASE_REF || undefined,
   repo: { summary: map.summary, stack: map.stack || [] },
@@ -1158,5 +1373,7 @@ return deepMask({
   gaps: failedLenses.map(l => l.name),
   skippedLenses,
   coverage,
+  nextSteps: buildNextSteps(),
+  summary: buildSummary(),
   sarif: WANT_SARIF ? buildSarif() : undefined,
 })

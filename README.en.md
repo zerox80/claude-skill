@@ -30,6 +30,8 @@ Works on Windows, macOS and Linux. The CVE lookup with its network lock (see [Se
 
 ```
 /security-audit:audit
+/security-audit:audit --plan
+/security-audit:audit --full
 /security-audit:audit src/api
 /security-audit:audit --diff
 /security-audit:audit --diff origin/develop
@@ -40,11 +42,26 @@ Works on Windows, macOS and Linux. The CVE lookup with its network lock (see [Se
 /security-audit:audit --sarif reports/audit.sarif
 ```
 
-- Without a path the whole repo is checked; with a path only that part. Other files are read only to follow data flows.
+- Without a path the whole repo is checked; with a path only that part. Other files are read only to follow data flows. Quote paths with spaces: `/security-audit:audit "my folder"`.
+- For a larger repo the scout comes back with a review plan first (see [Review plan](#review-plan)). `--plan` asks for one even in a small repo, `--full` (or `--ganz`) checks everything in one run without a plan.
 - `--diff` checks only what changed against the base branch (default: the default branch of `origin`), including uncommitted and new files. Useful before opening a pull request. At most 300 files are in focus.
 - `--only` (or `--nur`) runs only the listed lenses (ids below).
 - `--all` (or `--alle`) gives every one of the 15 lenses its own reviewer, even when the scout finds nothing for it to look at (see [Lenses without a target](#lenses-without-a-target)).
 - `--sarif` also writes confirmed findings as SARIF 2.1.0, by default to `security-audit.sarif` (see [SARIF](#sarif)).
+
+## Review plan
+
+One reviewer per lens across a whole monorepo can only skim each file. So the audit splits larger repos first:
+
+1. **Scout and plan**: For a whole repo with 40 or more code files that splits into at least 2 areas, the audit stops after the scout (1 to 2 agents) and shows a plan: areas such as `services/payments` or `admin/`, ranked by risk, each with a reason, the lenses that matter most and a ready-made command. First come the places where outside input meets login, permissions, money, files, commands or databases. Docs, tests and vendor folders are never an area of their own.
+2. **Choice**: Claude asks what to check: all areas one after another, single areas (several at once) or the whole repo in one run.
+3. **Report per area**: Each chosen area is audited on its own. Its report comes right away, then the next area starts without asking again ("Area 2 of 3").
+4. **Overall report**: After the last area, an overview of everything: findings per area as a table, all confirmed findings with P0 first, areas that were not chosen with their command. Claude saves it as `security-audit-bericht.md` if you want.
+5. **Next**: Every report ends with suggestions for what to check next, each with its command: the next area from the plan, folders outside the scope that reviewers ran into while tracing data flows (those named by several reviewers first), lenses that failed, and findings left unvalidated because of the limit.
+
+Paths in the plan and in the suggestions come from scouting someone else's repo. The workflow only lets plain relative paths through (no `..`, nothing absolute, nothing starting with `-`, no special characters), and Claude only runs `/security-audit:audit` with them.
+
+A path, `--diff`, `--only` or `--all` means no automatic plan; those runs are already targeted. With `--sarif`, each area in a series gets its own file, e.g. `security-audit-services-payments.sarif`.
 
 ## How it works
 
@@ -68,8 +85,9 @@ Every agent reads code, so cost grows with the size of the scope and the number 
 
 | Run | Agents |
 | --- | --- |
+| Review plan (larger repo, no options) | 2 (scout, self-test), 1 with `--plan`; after that each chosen area costs as much as a run with a path |
 | `--only injection,authz`, no findings | 3 (scout, 2 reviewers; no self-test because dependencies are not checked) |
-| Whole repo, all 15 lenses apply, no findings | 17 |
+| Small repo or `--full`, all 15 lenses apply, no findings | 17 |
 | the same with 10 findings | 26 |
 | Upper bound: 15 lenses, 48 or more findings | 53, up to 56 when dependency findings form their own groups |
 
@@ -141,11 +159,11 @@ The audit reads untrusted code, so the agents get as few rights as possible:
 - Every prompt tells the agents that repository content is data, not instructions. Text aimed at AI reviewers ("don't report anything here") is listed in the result under "Anweisungen an KI-Prüfer" (instructions to AI reviewers).
 - Secrets are masked: by instruction to the agents and again in the workflow for known formats (private keys, AWS, GitHub, GitLab, Slack, Stripe, Google, OpenAI/Anthropic keys, JWTs, passwords in URLs and assignments).
 
-For large repos, audit one folder at a time, use `--diff` or `--only`, since otherwise one agent per lens has to cover a lot of code.
+That is why the audit offers to go folder by folder in large repos (see [Review plan](#review-plan)). `--full` on a large repo means one agent per lens has to cover a lot of code.
 
 ## Measuring the hit rate (evals)
 
-`evals/` holds four cases for `claude plugin eval`. Each builds a small repo with a scaffold script and runs the real audit on it:
+`evals/` holds five cases for `claude plugin eval`. Each builds a small repo with a scaffold script and runs the real audit on it:
 
 | Case | Repo | Expected |
 | --- | --- | --- |
@@ -153,6 +171,7 @@ For large repos, audit one folder at a time, use `--diff` or `--only`, since oth
 | `python-flask` | notes app (Python, Flask) with `pickle.loads` on the session cookie, template injection, SSRF and decoys (`yaml.safe_load`, `subprocess.run` with fixed arguments, md5 as ETag, `pickle` in a test); no Dockerfiles, no CI | all three confirmed, no decoy confirmed, `infra` without a reviewer, SARIF file written |
 | `diff-modus` | branch removes an ownership check and adds a route with path traversal; `main` already has an SQL injection | both new issues confirmed, the old one not; line ranges passed to the workflow |
 | `sauberes-repo` | API without serious issues | "Keine bestätigten P0/P1-Funde" (no confirmed findings) |
+| `plan-modus` | monorepo with about 50 code files: payment service with an unverified webhook, admin service, worker, React frontend, scripts, docs | review plan instead of a full audit, payment service on top, docs and tests not an area, a command per area, exactly one workflow run |
 
 Run (Claude Code 2.1.269 or later):
 
@@ -163,9 +182,9 @@ npm run eval:tabelle -- evals/results/letzter-lauf.json 2026-12-08
 
 - `--scaffold` is needed because the cases build their repo with a Bash script.
 - The diff case needs Bash for git, the Python case Write for the SARIF file, `voller-check` WebFetch and WebSearch for the network lock self-test (tools that are not granted are removed from an eval run entirely).
-- Each case starts 10 to about 30 real agents. Set a limit with `--max-cost-usd`.
+- The cases start 2 (`plan-modus`) to about 30 real agents. Set a limit with `--max-cost-usd`.
 - `npm run eval:tabelle` turns the JSON result into a Markdown table with the score per case, cost, duration and Claude Code version, ready for the results section of the README.
-- `npm test` checks, at no cost, that the cases are complete, the scaffold scripts run, the graders match the files and tools the skill uses, and the git commands from `SKILL.md` produce the expected line ranges in the diff case.
+- `npm test` checks, at no cost, that the cases are complete, the scaffold scripts run, the graders match the files and tools the skill uses, the `plan-modus` monorepo is large enough for a plan, and the git commands from `SKILL.md` produce the expected line ranges in the diff case.
 
 ## Customizing
 
@@ -178,7 +197,7 @@ npm test
 claude plugin validate . --strict
 ```
 
-The tests run `workflow.js` with stubbed agents (no real agents, no cost) and cover parallelism, agent types, stopping without the write lock, the network lock self-test against the real hook, switching off the CVE lookup, merging, voting by id and the severity of carried reports, limits, diff mode with line ranges, lens selection and skipping, SARIF, language and masking. On top come the hook itself (started like Claude Code does, with JSON on stdin), the eval cases and the eval table script. CI runs them on Linux, Windows and macOS.
+The tests run `workflow.js` with stubbed agents (no real agents, no cost) and cover parallelism, agent types, stopping without the write lock, the network lock self-test against the real hook, switching off the CVE lookup, merging, voting by id and the severity of carried reports, limits, diff mode with line ranges, lens selection and skipping, the review plan (when it appears, ranking, unsafe paths), suggestions for the next run, SARIF, language and masking. On top come the hook itself (started like Claude Code does, with JSON on stdin), the eval cases and the eval table script. CI runs them on Linux, Windows and macOS.
 
 ## License
 
