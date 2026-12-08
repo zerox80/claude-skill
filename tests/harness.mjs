@@ -1,0 +1,44 @@
+// Lädt skills/audit/workflow.js und führt es mit nachgebauten Workflow-Hooks aus.
+// So lassen sich Zusammenführen, Abstimmung und Fallbacks ohne echte Agents testen.
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
+
+const here = dirname(fileURLToPath(import.meta.url))
+export const WORKFLOW_PATH = join(here, '..', 'skills', 'audit', 'workflow.js')
+
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+
+export function loadWorkflow() {
+  const source = readFileSync(WORKFLOW_PATH, 'utf8')
+  if (!/^export const meta = \{/m.test(source)) throw new Error('workflow.js muss mit "export const meta = {" beginnen')
+  const body = source.replace(/^export const meta = /m, 'const meta = ')
+  return new AsyncFunction('args', 'agent', 'phase', 'log', 'parallel', 'pipeline', 'budget', body)
+}
+
+// handler(call) bekommt { prompt, opts, label, agentType } und liefert das Ergebnis des Agents
+// (Objekt, null) oder wirft. Zurück kommen das Ergebnis des Workflows, alle Aufrufe und die Logzeilen.
+export async function runWorkflow(args, handler) {
+  const fn = loadWorkflow()
+  const calls = []
+  const logs = []
+  let running = 0
+  let maxRunning = 0
+  const agent = async (prompt, opts = {}) => {
+    const call = { prompt, opts, label: opts.label, agentType: opts.agentType }
+    calls.push(call)
+    running++
+    maxRunning = Math.max(maxRunning, running)
+    try {
+      await new Promise(r => setTimeout(r, 1))
+      return await handler(call)
+    } finally {
+      running--
+    }
+  }
+  const parallel = thunks => Promise.all(thunks.map(t => Promise.resolve().then(t).catch(() => null)))
+  const pipeline = () => { throw new Error('pipeline wird im Workflow nicht genutzt') }
+  const budget = { total: null, spent: () => 0, remaining: () => Infinity }
+  const result = await fn(args, agent, () => {}, m => logs.push(m), parallel, pipeline, budget)
+  return { result, calls, logs, maxRunning }
+}
