@@ -1,0 +1,14 @@
+{
+  "name": "claude-skill",
+  "owner": { "name": "zerox80" },
+  "metadata": {
+    "description": "Claude-Code-Plugins von zerox80"
+  },
+  "plugins": [
+    {
+      "name": "security-audit",
+      "source": "./",
+      "description": "Sicherheitscheck eines Repos auf P0/P1-Lücken: Repo erkunden, 15 Security-Agents (höchstens 5 gleichzeitig), 3 Agents zur Gegenprüfung."
+    }
+  ]
+}
