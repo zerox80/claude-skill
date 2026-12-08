@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { runWorkflow } from './harness.mjs'
+import { evalTable } from '../scripts/eval-tabelle.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const EVALS = join(root, 'evals')
@@ -54,6 +55,35 @@ test('Eval-Fälle sind vollständig aufgebaut', () => {
       if (fields.type === 'tool_used') assert.ok(fields.tool, `${name}/${g}: tool fehlt`)
     }
   }
+})
+
+test('voller-check prüft die Netzwerk-Sperre im echten Lauf', () => {
+  const prompt = frontmatter(readFileSync(join(EVALS, 'voller-check', 'prompt.md'), 'utf8'))
+  // Nicht freigegebene Werkzeuge fehlen im Eval-Lauf ganz, dann könnte der Selbsttest nichts zeigen.
+  // Ohne Bash bleibt node --version ungeprüft, also entscheidet der Selbsttest.
+  assert.match(prompt.fields.allowed_tools, /\bWebFetch\b/)
+  assert.match(prompt.fields.allowed_tools, /\bWebSearch\b/)
+  assert.doesNotMatch(prompt.fields.allowed_tools, /\bBash\b/)
+  const grader = frontmatter(readFileSync(join(EVALS, 'voller-check', 'graders', 'netzsperre-bestaetigt.md'), 'utf8'))
+  assert.equal(grader.fields.type, 'llm')
+  const skill = readFileSync(join(root, 'skills', 'audit', 'SKILL.md'), 'utf8')
+  assert.match(skill, /"Netzwerk-Sperre: bestätigt"/, 'der Grader sucht die Zeile, die SKILL.md vorgibt')
+})
+
+test('eval-tabelle macht aus dem JSON-Ergebnis eine Tabelle', () => {
+  const table = evalTable({
+    schemaVersion: 1,
+    aggregates: { overallScore: 0.875, casesPassed: 3, casesTotal: 4 },
+    cases: [{ name: 'voller-check', aggregates: { score: 1 } }, { name: 'diff-modus', aggregates: { score: 0.5 } }],
+    costUsd: 23.456,
+    durationSeconds: 1830,
+    claudeVersion: '2.1.339',
+  }, { date: '2026-12-08' })
+  assert.match(table, /^\| `voller-check` \| 100 % \|$/m)
+  assert.match(table, /^\| `diff-modus` \| 50 % \|$/m)
+  assert.match(table, /Gesamt: 88 % · 3 von 4 Fällen bestanden · Kosten: 23\.46 \$ · Dauer: 31 min · Claude Code 2\.1\.339 · Stand 2026-12-08/)
+  assert.match(evalTable({ cases: [], partial: true, partialReason: 'cost_ceiling' }), /unvollständig \(cost_ceiling\)/)
+  assert.throws(() => evalTable({}), /cases fehlt/)
 })
 
 // Git Bash unter Windows (neben dem installierten git, nicht die WSL-bash), sonst bash aus dem PATH
