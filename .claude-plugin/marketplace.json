@@ -11,7 +11,7 @@
     {
       "name": "security-audit",
       "source": "./",
-      "description": "Sicherheitscheck eines Repos, Ordners oder Branch-Diffs auf P0/P1-Lücken: Repo erkunden, bis zu 15 Security-Agents (höchstens 5 gleichzeitig), je 4 Funde von 3 Agents gegengeprüft, auf Wunsch als SARIF.",
+      "description": "Sicherheitscheck eines Repos, Ordners oder Branch-Diffs auf P0/P1-Lücken: Repo erkunden, bei größeren Repos Prüfplan nach Bereichen mit Bericht je Bereich und Gesamtbericht, bis zu 15 Security-Agents (höchstens 5 gleichzeitig), je 4 Funde von 3 Agents gegengeprüft, auf Wunsch als SARIF.",
       "category": "security",
       "tags": ["security", "audit"]
     }

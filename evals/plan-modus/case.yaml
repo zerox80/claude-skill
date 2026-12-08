@@ -1,0 +1,5 @@
+schema_version: "1.1"
+name: plan-modus
+tags: [plan]
+context:
+  scaffold_script: fixture.sh

@@ -32,7 +32,7 @@ function frontmatter(text) {
 }
 
 test('Eval-Fälle sind vollständig aufgebaut', () => {
-  assert.deepEqual(CASES.sort(), ['diff-modus', 'python-flask', 'sauberes-repo', 'voller-check'])
+  assert.deepEqual(CASES.sort(), ['diff-modus', 'plan-modus', 'python-flask', 'sauberes-repo', 'voller-check'])
   for (const name of CASES) {
     const dir = join(EVALS, name)
     const prompt = frontmatter(readFileSync(join(dir, 'prompt.md'), 'utf8'))
@@ -171,6 +171,52 @@ test('Scaffold sauberes-repo baut ein Repo ohne die bekannten Muster', { skip: !
   } finally {
     cleanup()
   }
+})
+
+// Code-Dateien so gezählt, wie die Erkundung es soll: ohne Tests und Doku
+function codeFiles(dir, rel = '') {
+  return readdirSync(join(dir, rel), { withFileTypes: true }).flatMap(e => {
+    const path = rel ? `${rel}/${e.name}` : e.name
+    if (e.isDirectory()) return ['.git', 'node_modules', 'test', 'tests', 'docs'].includes(e.name) ? [] : codeFiles(dir, path)
+    return /\.(jsx?|tsx?|py)$/.test(e.name) ? [path] : []
+  })
+}
+
+test('Scaffold plan-modus baut ein Monorepo, das groß genug für den Prüfplan ist', { skip: !BASH && 'bash nicht gefunden' }, () => {
+  const { dir, sh, cleanup } = scaffold('plan-modus')
+  try {
+    const minFiles = Number(/const PLAN_MIN_FILES = (\d+)/.exec(readFileSync(join(root, 'skills', 'audit', 'workflow.js'), 'utf8'))[1])
+    const files = codeFiles(dir)
+    assert.ok(files.length >= minFiles + 10, `nur ${files.length} Code-Dateien`)
+    for (const area of ['services/payments/', 'services/admin/', 'services/worker/', 'web/src/', 'scripts/']) {
+      assert.ok(files.some(f => f.startsWith(area)), area)
+    }
+    // Der riskante Bereich: Webhook ohne Signaturprüfung, Betrag aus dem Request
+    assert.doesNotMatch(readFileSync(join(dir, 'services/payments/routes/webhook.js'), 'utf8'), /constructEvent|signature/i)
+    assert.match(readFileSync(join(dir, 'services/payments/routes/checkout.js'), 'utf8'), /const \{ orderId, amount, currency \} = req\.body/)
+    assert.equal(sh('git status --porcelain').trim(), '')
+  } finally {
+    cleanup()
+  }
+})
+
+test('plan-modus: der Grader erwartet genau den Befehl, den der Workflow baut', async () => {
+  const grader = frontmatter(readFileSync(join(EVALS, 'plan-modus', 'graders', 'befehl-zahlungsdienst.md'), 'utf8'))
+  const pattern = new RegExp(grader.fields.pattern.replace(/^'|'$/g, ''))
+  const scout = {
+    summary: 'Marktplatz', stack: ['node'], entryPoints: [], trustBoundaries: [], lensHints: [], codeFiles: 55,
+    areas: [
+      { path: 'web/src', title: 'Frontend', why: 'w', risk: 'niedrig', lenses: ['xss'], files: 39 },
+      { path: 'services/payments/', title: 'Zahlungen', why: 'w', risk: 'hoch', lenses: ['authz'], files: 6 },
+    ],
+  }
+  const { result } = await runWorkflow({}, call => (call.label === 'erkunden' ? scout : { called: true, toolResult: '' }))
+  assert.equal(result.mode, 'plan')
+  assert.match(result.plan[0].command, pattern)
+  const prompt = frontmatter(readFileSync(join(EVALS, 'plan-modus', 'prompt.md'), 'utf8'))
+  // Ohne Frage-Werkzeug endet der Lauf mit dem Plan; ein zweiter Workflow-Lauf wäre ein Fehler
+  assert.doesNotMatch(prompt.fields.allowed_tools, /AskUserQuestion/)
+  assert.equal(prompt.body, '/security-audit:audit')
 })
 
 test('Diff-Fall: die Befehle aus SKILL.md liefern Zeilenangaben, die der Workflow richtig liest', { skip: !BASH && 'bash nicht gefunden' }, async () => {
