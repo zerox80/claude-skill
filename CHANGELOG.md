@@ -20,9 +20,14 @@
 
 - Pfade aus der Erkundung und aus `followUps` stammen aus fremdem Code und landen in Befehlen. Der Workflow lässt nur einfache relative Pfade durch: kein `..`, nichts Absolutes, nichts, was mit `-` beginnt, nur Buchstaben, Ziffern, Leerzeichen und `. _ - / @ +`. Pfade mit Leerzeichen werden in Anführungszeichen gesetzt, ein Basis-Ref nur übernommen, wenn er wie ein git-Ref aussieht.
 
+### Weniger doppelte Funde
+
+- Melden viele Prüfer dieselbe Lücke, auch außerhalb ihres Schwerpunkts, passten bisher nur 5 weitere Meldungen zum Hauptfund. Jede weitere wurde ein eigener Fund und bekam eigene Gegenprüfer. Auf einem kleinen Repo mit 5 Lücken waren das 15 bestätigte Funde und 12 statt 6 Gegenprüfer. `MAX_ALSO_REPORTED` steht jetzt auf 20, damit eine Lücke ein Fund bleibt, auch wenn alle 15 Prüfer sie melden. Was darüber hinausgeht, wird weiter ein eigener Fund und verschwindet nicht.
+
 ### Tests und Evals
 
 - Tests für Auslöser, Reihenfolge, Obergrenze und unsichere Pfade des Plans, für `nextSteps` und `summary`.
+- Der Test für übergelaufene Meldungen läuft mit dem neuen Limit, dazu ein Test, in dem alle 15 Prüfer dieselbe Lücke melden.
 - Neuer Eval-Fall `plan-modus`: Monorepo mit gut 50 Code-Dateien; erwartet einen Plan statt eines vollen Checks, mit dem Zahlungsdienst ganz oben.
 
 ## 0.6.0

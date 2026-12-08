@@ -75,7 +75,7 @@ The 15 lenses and their ids: `injection` (query injection), `command-exec` (comm
 
 The 3 validator angles: reachability, technical correctness and mitigations, impact and severity. A finding is P0 only if 2 validators vote P0.
 
-Findings at the same spot (same file; same category at most 5 lines apart, different category at most 2) are merged. Exceptions: dependencies only on the same line, because each line of a manifest is a different package, and findings without a line only with the same category and title. The other reports are not lost: up to 5 travel with the main finding under their own id (`F3.1`, `F3.2`, ...), any further one becomes a finding of its own. If at least 2 validators see a carried report as a separate issue, it becomes a confirmed finding, with its severity set by their votes rather than by the reporter.
+Findings at the same spot (same file; same category at most 5 lines apart, different category at most 2) are merged. Exceptions: dependencies only on the same line, because each line of a manifest is a different package, and findings without a line only with the same category and title. The other reports are not lost: up to 20 travel with the main finding under their own id (`F3.1`, `F3.2`, ...), any further one becomes a finding of its own. If at least 2 validators see a carried report as a separate issue, it becomes a confirmed finding, with its severity set by their votes rather than by the reporter.
 
 At most 48 findings are validated; the rest is returned and shown as "unvalidated".
 

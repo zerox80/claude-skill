@@ -76,7 +76,7 @@ Die 3 Prüfsichten: Erreichbarkeit, technische Korrektheit & Schutzmaßnahmen, A
 
 Insgesamt laufen 1 + 1 (Selbsttest) + Zahl der Schwerpunkte mit Bezug + 3 je angefangene 4 Funde (alle 15 Schwerpunkte, 10 Funde: 26 Agents). Gegengeprüft werden höchstens 48 Funde; der Rest kommt als "ungeprüft" zurück und wird so auch angezeigt.
 
-Funde an derselben Stelle (gleiche Datei; gleiche Kategorie höchstens 5, andere Kategorie höchstens 2 Zeilen auseinander) werden zusammengeführt. Ausnahmen: Abhängigkeiten nur in derselben Zeile, weil in einem Manifest jede Zeile ein anderes Paket ist, und Funde ohne Zeilenangabe nur bei gleicher Kategorie und gleichem Titel. Die übrigen Meldungen gehen nicht verloren: Bis zu 5 davon sehen die Prüfer beim Hauptfund mit eigener Kennung (`F3.1`, `F3.2`, ...), jede weitere wird ein eigener Fund. Wenn mindestens 2 Prüfer eine mitgeführte Meldung als eigenständiges Problem sehen, erscheint sie als eigener bestätigter Fund. Ihre Schwere bestimmen dann die Prüfer wie beim Hauptfund (P0 nur mit 2 P0-Stimmen), nicht der Melder.
+Funde an derselben Stelle (gleiche Datei; gleiche Kategorie höchstens 5, andere Kategorie höchstens 2 Zeilen auseinander) werden zusammengeführt. Ausnahmen: Abhängigkeiten nur in derselben Zeile, weil in einem Manifest jede Zeile ein anderes Paket ist, und Funde ohne Zeilenangabe nur bei gleicher Kategorie und gleichem Titel. Die übrigen Meldungen gehen nicht verloren: Bis zu 20 davon sehen die Prüfer beim Hauptfund mit eigener Kennung (`F3.1`, `F3.2`, ...), jede weitere wird ein eigener Fund. Wenn mindestens 2 Prüfer eine mitgeführte Meldung als eigenständiges Problem sehen, erscheint sie als eigener bestätigter Fund. Ihre Schwere bestimmen dann die Prüfer wie beim Hauptfund (P0 nur mit 2 P0-Stimmen), nicht der Melder.
 
 ## Kosten
 
@@ -212,7 +212,7 @@ In `workflow.js`:
 - `RUBRIC`: was als P0/P1 zählt und was nicht gemeldet wird
 - `MAX_PARALLEL` (Standard 5, per `args.maxParallel` bis 10), `MIN_CONFIDENCE` (7), `VOTES_NEEDED` (2)
 - `BATCH_SIZE` (4 Funde je Prüfgruppe), `MAX_VALIDATED` (48), `MAX_FILES` (300 im Diff-Modus)
-- `MERGE_LINES_SAME_CATEGORY` (5), `MERGE_LINES_OTHER_CATEGORY` (2), `MAX_ALSO_REPORTED` (5)
+- `MERGE_LINES_SAME_CATEGORY` (5), `MERGE_LINES_OTHER_CATEGORY` (2), `MAX_ALSO_REPORTED` (20)
 - `MAX_RANGES_PER_FILE` (20 Zeilenbereiche je Datei im Prompt), `DIFF_NEAR_LINES` (3)
 - `SECRET_PATTERNS`: welche Geheimnis-Formate im Ergebnis maskiert werden
 - `SECURITY_SEVERITY`: die Werte für `security-severity` im SARIF

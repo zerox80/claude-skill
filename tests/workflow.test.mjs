@@ -210,8 +210,8 @@ test('Zusammenführen: gleiche Kategorie bis 5 Zeilen, andere Kategorie bis 2 Ze
   assert.ok(result.confirmed.some(f => f.category === 'authz' && f.line === 13))
 })
 
-test('Weitere Meldungen: höchstens 5 mitgeführt, der Rest wird eigener Fund statt zu verschwinden', async () => {
-  const near = Array.from({ length: 7 }, (_, i) => finding({ line: 10 + (i % 3), title: `Meldung ${i}`, confidence: 9 - (i ? 1 : 0) }))
+test('Weitere Meldungen: höchstens 20 mitgeführt, der Rest wird eigener Fund statt zu verschwinden', async () => {
+  const near = Array.from({ length: 23 }, (_, i) => finding({ line: 10 + (i % 3), title: `Meldung ${i}`, confidence: 9 - (i ? 1 : 0) }))
   const { result, calls, logs } = await runWorkflow({}, handler({
     findingsByLens: { injection: near },
     // Titel statt Kennung: zählt als Rückfall auch
@@ -219,13 +219,25 @@ test('Weitere Meldungen: höchstens 5 mitgeführt, der Rest wird eigener Fund st
   }))
   assert.equal(result.stats.afterMerge, 2)
   const [first, second] = result.rejected
-  assert.equal(first.reports, 6)
-  assert.equal(second.reports, 1)
-  assert.equal(second.title, 'Meldung 6')
+  assert.equal(first.reports, 21)
+  assert.equal(second.reports, 2)
+  assert.equal(second.title, 'Meldung 21')
   assert.ok(logs.some(l => l.includes('1 Meldungen an schon vollen Stellen')))
   const validatorPrompt = calls.find(c => c.label === 'validieren:impact:1').prompt
-  assert.equal((validatorPrompt.match(/"title": "Meldung/g) || []).length, 7, 'Hauptfund mit 5 weiteren plus der übergelaufene')
+  assert.equal((validatorPrompt.match(/"title": "Meldung/g) || []).length, 23, 'Hauptfund mit 20 weiteren, dazu der übergelaufene mit seiner einen weiteren Meldung')
   assert.deepEqual(first.alsoConfirmed.map(a => a.title), ['Meldung 2'])
+})
+
+test('Melden alle 15 Prüfer dieselbe Lücke, bleibt sie ein Fund und wird einmal gegengeprüft', async () => {
+  const lensIds = ['injection', 'command-exec', 'authn', 'authz', 'secrets', 'crypto', 'xss', 'ssrf', 'files', 'deserialization', 'web-config', 'logic', 'supply-chain', 'infra', 'data-exposure']
+  const findingsByLens = Object.fromEntries(lensIds.map(id => [id, [finding({ title: `Login-Injection (${id})` })]]))
+  const { result, calls } = await runWorkflow({ allLenses: true }, handler({ findingsByLens }))
+  assert.equal(result.stats.rawFindings, 15)
+  assert.equal(result.stats.afterMerge, 1)
+  assert.equal(result.confirmed.length, 1)
+  assert.equal(result.confirmed[0].reports, 15)
+  assert.equal(result.confirmed[0].alsoReported.length, 14)
+  assert.equal(calls.filter(c => c.label.startsWith('validieren:')).length, 3, 'ein Fund, eine Gruppe, 3 Prüfer')
 })
 
 test('Weitere Meldungen werden über ihre Kennung bestätigt und landen im SARIF', async () => {

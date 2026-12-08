@@ -67,8 +67,10 @@ const MAX_VALIDATED = 48
 // Zusammenführen: gleiche Kategorie bis 5 Zeilen Abstand, verschiedene Kategorien bis 2 Zeilen.
 const MERGE_LINES_SAME_CATEGORY = 5
 const MERGE_LINES_OTHER_CATEGORY = 2
-// Weitere Meldungen an derselben Stelle, die beim Hauptfund mitgeführt werden
-const MAX_ALSO_REPORTED = 5
+// Weitere Meldungen an derselben Stelle, die beim Hauptfund mitgeführt werden. Bis zu 15 Prüfer können dieselbe
+// Lücke melden, auch außerhalb ihres Schwerpunkts. Das Limit soll sie nicht in mehrere Funde zerlegen, denn jeder
+// Fund bekommt eigene Gegenprüfer.
+const MAX_ALSO_REPORTED = 20
 
 if (allFiles.length > MAX_FILES) {
   log(`Diff-Modus: ${allFiles.length} geänderte Dateien, nur die ersten ${MAX_FILES} stehen im Fokus.`)
