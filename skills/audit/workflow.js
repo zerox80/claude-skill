@@ -57,7 +57,7 @@ const MAX_PLAN_AREAS = 8
 // Vorschläge für den nächsten Lauf im Ergebnis
 const MAX_NEXT_STEPS = 5
 // Muss zu .claude-plugin/plugin.json passen (ein Test prüft das)
-const VERSION = '0.7.0'
+const VERSION = '0.7.1'
 const MIN_CONFIDENCE = 7
 const VOTES_NEEDED = 2
 // Gegenprüfung: Funde werden in Gruppen zu BATCH_SIZE aufgeteilt, jede Gruppe prüfen alle 3 Prüfer.

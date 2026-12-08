@@ -191,7 +191,7 @@ npm run eval:tabelle -- evals/results/letzter-lauf.json 2026-12-08
 
 ### Ergebnisse
 
-Noch kein veröffentlichter Lauf mit Version 0.7.0. Die Tabelle aus `npm run eval:tabelle` kommt hierher, mit Datum und Claude-Code-Version, damit klar ist, worauf sich die Zahlen beziehen.
+Noch kein veröffentlichter Lauf mit Version 0.7.1. Die Tabelle aus `npm run eval:tabelle` kommt hierher, mit Datum und Claude-Code-Version, damit klar ist, worauf sich die Zahlen beziehen.
 
 ## Dateien
 
