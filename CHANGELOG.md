@@ -1,5 +1,9 @@
 # Änderungen
 
+## 0.8.2
+
+- Der Prüfplan hat jetzt bis zu 12 statt 8 Bereiche (`MAX_PLAN_AREAS`). Mit höchstens 80 Code-Dateien je Bereich deckte ein Plan bisher nur etwa 640 Dateien ab, jetzt bis zu etwa 960. Was darüber hinausgeht, bleibt wie bisher außen vor, und der Plan sagt, wie viel er abdeckt.
+
 ## 0.8.1
 
 ### Prüfplan: höchstens 80 Dateien je Bereich

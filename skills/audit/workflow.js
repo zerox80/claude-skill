@@ -118,7 +118,8 @@ const WANT_SARIF = input.sarif === true
 // und der Workflow hört nach der Erkundung auf. plan: true erzwingt das, plan: false schaltet es ab.
 // Automatisch nur ohne Pfad, Diff, --nur und --alle, ab PLAN_MIN_FILES Code-Dateien und mindestens 2 Bereichen.
 const PLAN_MIN_FILES = 40
-const MAX_PLAN_AREAS = 8
+// 12 Bereiche zu höchstens MAX_AREA_FILES Dateien decken bis zu 960 Code-Dateien ab
+const MAX_PLAN_AREAS = 12
 // Ein Bereich soll so klein sein, dass ein Prüfer je Schwerpunkt ihn gründlich liest. Größere Ordner teilt die
 // Erkundung in Unterordner auf. Meldet sie trotzdem mehr, bekommt der Bereich erst einen Teilplan (--plan),
 // statt in einem zu großen Lauf geprüft zu werden.
@@ -126,7 +127,7 @@ const MAX_AREA_FILES = 80
 // Vorschläge für den nächsten Lauf im Ergebnis
 const MAX_NEXT_STEPS = 5
 // Muss zu .claude-plugin/plugin.json passen (ein Test prüft das)
-const VERSION = '0.8.1'
+const VERSION = '0.8.2'
 const MIN_CONFIDENCE = 7
 const VOTES_NEEDED = 2
 // Gegenprüfung: Funde werden in Gruppen zu BATCH_SIZE aufgeteilt, jede Gruppe prüfen alle 3 Prüfer.

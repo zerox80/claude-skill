@@ -798,9 +798,10 @@ test('Prüfplan: unsichere Pfade aus der Erkundung werden verworfen, gültige be
   const scout = bigScout([...bad.map(p => area(p)), ...good.map(p => area(p, 'mittel')), area('services/api'), ...many])
   const { result, logs } = await runWorkflow({ plan: true }, handler({ scout }))
   assert.deepEqual(result.plan.slice(0, 3).map(a => a.path), ['services/api', 'mein ordner', 'apps/web'])
-  assert.equal(result.plan.length, 8)
+  assert.equal(result.plan.length, 12)
   assert.equal(result.plan[1].command, '/security-audit:audit "mein ordner"')
-  assert.equal(result.stats.planAreasDropped, bad.length + 5)
+  // 13 gültige Bereiche, höchstens 12 im Plan
+  assert.equal(result.stats.planAreasDropped, bad.length + 1)
   assert.ok(logs.some(l => l.includes('verworfen')))
   for (const a of result.plan) assert.doesNotMatch(a.command, /\.\.|--alle|;|\$/)
 })
