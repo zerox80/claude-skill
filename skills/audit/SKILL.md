@@ -63,7 +63,7 @@ Rufe das Workflow-Tool auf mit:
   - im Diff-Modus zusätzlich `files` (Liste der Pfade relativ zum Repo-Root), `baseRef` und, falls ermittelt, `diff` (die Ausgabe aus Schritt 5 als ein String)
   - `allowUnrestricted: true` nur, wenn der Nutzer nach einem Abbruch (siehe unten) ausdrücklich zugestimmt hat
 
-Schicke das Skript nicht inline und ändere es nicht. Der Workflow läuft im Hintergrund; warte auf die Benachrichtigung und frage den Status nicht ab.
+Schicke das Skript nicht von dir aus inline und ändere es nicht. Lehnt das Workflow-Tool den `scriptPath` ab, meist weil der Skill-Ordner nicht zum Arbeitsverzeichnis gehört, lies `workflow.js` vollständig und übergib den Inhalt unverändert als `script`, mit denselben `args`: ohne Zeilennummern, nichts gekürzt, nichts ergänzt. Leg keine Kopie ins Arbeitsverzeichnis, die Prüfer würden sie als Teil des Repos mitlesen. Der Workflow läuft im Hintergrund; warte auf die Benachrichtigung und frage den Status nicht ab.
 
 ### 3. Ergebnis darstellen
 

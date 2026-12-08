@@ -24,6 +24,10 @@
 
 - Melden viele Prüfer dieselbe Lücke, auch außerhalb ihres Schwerpunkts, passten bisher nur 5 weitere Meldungen zum Hauptfund. Jede weitere wurde ein eigener Fund und bekam eigene Gegenprüfer. Auf einem kleinen Repo mit 5 Lücken waren das 15 bestätigte Funde und 12 statt 6 Gegenprüfer. `MAX_ALSO_REPORTED` steht jetzt auf 20, damit eine Lücke ein Fund bleibt, auch wenn alle 15 Prüfer sie melden. Was darüber hinausgeht, wird weiter ein eigener Fund und verschwindet nicht.
 
+### Start des Workflows
+
+- Lehnt das Workflow-Tool den `scriptPath` ab, etwa weil der Skill-Ordner nicht im Arbeitsverzeichnis liegt, liest Claude `workflow.js` und übergibt den Inhalt unverändert als `script`. Dafür stand im Skill bisher nichts, der Check kam dann gar nicht erst in Gang. `logic-audit` hat dieselbe Regel schon.
+
 ### Tests und Evals
 
 - Tests für Auslöser, Reihenfolge, Obergrenze und unsichere Pfade des Plans, für `nextSteps` und `summary`.
