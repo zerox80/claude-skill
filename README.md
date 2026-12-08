@@ -94,11 +94,11 @@ Günstiger wird es mit einem Pfad (`/security-audit:audit src/api`), mit `--diff
 
 ### Fortsetzen statt neu starten
 
-Bricht ein Lauf ab (Nutzungslimit, gestoppt) oder bleiben Funde offen, weil Gegenprüfer ausgefallen sind, bietet Claude an, ihn fortzusetzen. Dafür startet Claude den Workflow mit denselben Argumenten und der `runId` des ersten Laufs neu (`resumeFromRunId`). Agents, die schon fertig waren, kommen aus dem Cache und kosten nichts mehr; erst ab dem ersten ausgefallenen Agent wird wieder gearbeitet. Das geht nur in derselben Sitzung.
+Bricht ein Lauf ab (Nutzungslimit, gestoppt) oder sind Prüfer oder Gegenprüfer ausgefallen, bietet Claude an, ihn fortzusetzen. Dafür startet Claude den Workflow mit denselben Argumenten und der `runId` des ersten Laufs neu (`resumeFromRunId`). Agents, die schon fertig waren, kommen aus dem Cache und kosten nichts mehr; nur die ausgefallenen laufen neu, und ihre Funde werden mit den übrigen gegengeprüft. Nach einem Nutzungslimit reicht es, "weiter" zu schreiben, sobald es wieder frei ist; in einer Reihe von Bereichen geht es danach mit dem nächsten weiter. Das geht nur in derselben Sitzung (eine geschlossene öffnet `claude --resume` wieder).
 
 ## Schwerpunkte ohne Bezug
 
-7 Schwerpunkte hängen an einer Technik, die ein Repo haben kann oder nicht. Für jeden gibt `workflow.js` ein Kriterium vor (`irrelevantIf`), das die Erkundung mit Grep und Glob prüft:
+7 Schwerpunkte hängen an einer Technik, die ein Repo haben kann oder nicht. Für jeden gibt der Workflow ein Kriterium vor (`irrelevantIf`), das die Erkundung mit Grep und Glob prüft:
 
 | Schwerpunkt | Kein eigener Prüfer, wenn |
 | --- | --- |
@@ -197,12 +197,12 @@ npm run eval:tabelle -- evals/results/letzter-lauf.json 2026-12-08
 
 ### Ergebnisse
 
-Noch kein veröffentlichter Lauf mit Version 0.8.2. Die Tabelle aus `npm run eval:tabelle` kommt hierher, mit Datum und Claude-Code-Version, damit klar ist, worauf sich die Zahlen beziehen.
+Noch kein veröffentlichter Lauf mit Version 0.8.3. Die Tabelle aus `npm run eval:tabelle` kommt hierher, mit Datum und Claude-Code-Version, damit klar ist, worauf sich die Zahlen beziehen.
 
 ## Dateien
 
 - `skills/audit/SKILL.md`: Anleitung für Claude (Vorbereitung, Start, Darstellung)
-- `skills/audit/workflow.js`: das Workflow-Skript mit Schwerpunkten, Rubrik, Prompts, Parallelitätsgrenze, Diff-Auswertung und Abstimmung
+- `workflows/audit-workflow.js`: das Workflow-Skript mit Schwerpunkten, Rubrik, Prompts, Parallelitätsgrenze, Diff-Auswertung und Abstimmung. Es liegt als Workflow des Plugins vor; die Skill startet es über seinen Namen `security-audit:audit-workflow`, nicht über einen Dateipfad
 - `agents/auditor.md`, `agents/advisory-auditor.md`: die beiden nur lesenden Agent-Typen
 - `hooks/hooks.json`, `hooks/netzsperre.mjs`: die Netzwerk-Sperre
 - `evals/`: die Eval-Fälle für `claude plugin eval`
@@ -211,7 +211,7 @@ Noch kein veröffentlichter Lauf mit Version 0.8.2. Die Tabelle aus `npm run eva
 
 ## Anpassen
 
-In `workflow.js`:
+In `workflows/audit-workflow.js`:
 
 - `ALL_LENSES`: die 15 Schwerpunkte, mit `irrelevantIf` für die, die ohne Bezug entfallen dürfen
 - `VALIDATORS`: die 3 Prüfsichten
@@ -235,7 +235,7 @@ npm test
 claude plugin validate . --strict
 ```
 
-Die Tests führen `workflow.js` mit nachgebauten Agents aus (keine echten Agents, keine Kosten) und prüfen Parallelität, Agent-Typen, Abbruch ohne Schreibsperre, Selbsttest der Netzwerk-Sperre (mit dem echten Hook), Abschalten des CVE-Abgleichs, Zusammenführen, Abstimmung über Kennungen und Schwere weiterer Meldungen, Obergrenzen, offene Funde bei ausgefallenen Gegenprüfern, Fehlergründe, Diff-Modus mit Zeilenangaben und gelöschten Dateien, Auswahl und Überspringen der Schwerpunkte, Prüfplan (wann er kommt, Reihenfolge, unsichere Pfade, zu große Bereiche), Vorschläge für den nächsten Lauf, SARIF, Sprache, Maskierung und Eingaben, die nicht genau der erwarteten Form entsprechen (`args` als JSON-String, absolute Pfade, anders geschriebene Kennungen). Dazu kommen die Netzwerk-Sperre (der Hook wird wie von Claude Code mit JSON auf stdin gestartet) und die Eval-Fälle. Sie laufen in GitHub Actions unter Linux, Windows und macOS.
+Die Tests führen `workflows/audit-workflow.js` mit nachgebauten Agents aus (keine echten Agents, keine Kosten) und prüfen Parallelität, Agent-Typen, Abbruch ohne Schreibsperre, Selbsttest der Netzwerk-Sperre (mit dem echten Hook), Abschalten des CVE-Abgleichs, Zusammenführen, Abstimmung über Kennungen und Schwere weiterer Meldungen, Obergrenzen, offene Funde bei ausgefallenen Gegenprüfern, Fehlergründe, Diff-Modus mit Zeilenangaben und gelöschten Dateien, Auswahl und Überspringen der Schwerpunkte, Prüfplan (wann er kommt, Reihenfolge, unsichere Pfade, zu große Bereiche), Vorschläge für den nächsten Lauf, SARIF, Sprache, Maskierung und Eingaben, die nicht genau der erwarteten Form entsprechen (`args` als JSON-String, absolute Pfade, anders geschriebene Kennungen). Dazu kommen die Netzwerk-Sperre (der Hook wird wie von Claude Code mit JSON auf stdin gestartet) und die Eval-Fälle. Sie laufen in GitHub Actions unter Linux, Windows und macOS.
 
 ## Lizenz
 

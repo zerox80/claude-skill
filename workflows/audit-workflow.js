@@ -1,7 +1,7 @@
 export const meta = {
-  name: 'security-audit',
-  description: 'Repo erkunden, bis zu 15 Security-Agents (max. 5 gleichzeitig) suchen P0/P1-Lücken, je 4 Funde prüfen 3 Agents gegen',
-  whenToUse: 'Sicherheitscheck eines Repos, Ordners oder Branch-Diffs auf kritische (P0) und hohe (P1) Schwachstellen',
+  name: 'audit-workflow',
+  description: 'Workflow hinter /security-audit:audit: Repo erkunden, bis zu 15 Security-Agents (max. 5 gleichzeitig) suchen P0/P1-Lücken, je 4 Funde prüfen 3 Agents gegen',
+  whenToUse: 'Wird nur von der Skill /security-audit:audit gestartet, mit den args, die sie sammelt (scope, root, language, ...). Ohne args (jemand hat nur diesen Befehl getippt) keinen Workflow starten, sondern auf /security-audit:audit verweisen.',
   phases: [
     { title: 'Erkunden', detail: '1 Agent kartiert Repo und Angriffsfläche und erkennt Schwerpunkte ohne Bezug, daneben Selbsttest der Netzwerk-Sperre' },
     { title: 'Prüfen', detail: 'bis zu 15 Agents mit je einem Schwerpunkt, höchstens 5 gleichzeitig' },
@@ -12,6 +12,18 @@ export const meta = {
 // ---------------------------------------------------------------------------
 // Eingaben
 // ---------------------------------------------------------------------------
+
+// Der Workflow liegt als Plugin-Workflow vor und steht damit auch als Befehl in der Liste. Ohne args hat ihn
+// niemand über die Skill gestartet: Dann fehlen Sprache, root und die Vorbereitung (Diff, Node-Prüfung), und
+// es startet kein Agent.
+if (args === undefined || args === null) {
+  log('Ohne args gestartet: Den Check startet /security-audit:audit.')
+  return {
+    aborted: true,
+    kind: 'eingabe',
+    reason: 'Der Workflow wurde ohne Argumente gestartet und hat nichts geprüft. Starte den Check mit /security-audit:audit; die Skill sammelt Scope, Sprache und die übrigen Argumente und startet dann diesen Workflow.',
+  }
+}
 
 // args kommt normalerweise als Objekt. Schickt das aufrufende Modell es als JSON-String, wird der String
 // geparst, statt ihn als Pfad zu nehmen: Sonst liefe der Check über einen Scope wie '{"scope": ".", ...}'.
@@ -127,7 +139,7 @@ const MAX_AREA_FILES = 80
 // Vorschläge für den nächsten Lauf im Ergebnis
 const MAX_NEXT_STEPS = 5
 // Muss zu .claude-plugin/plugin.json passen (ein Test prüft das)
-const VERSION = '0.8.2'
+const VERSION = '0.8.3'
 const MIN_CONFIDENCE = 7
 const VOTES_NEEDED = 2
 // Gegenprüfung: Funde werden in Gruppen zu BATCH_SIZE aufgeteilt, jede Gruppe prüfen alle 3 Prüfer.
@@ -1527,7 +1539,11 @@ function buildNextSteps() {
   }
   if (failedLenses.length) {
     const ids = failedLenses.map(l => l.id)
-    steps.push({ kind: 'ausgefallen', reason: `Diese Schwerpunkte sind ausgefallen und nicht geprüft: ${ids.join(', ')}.`, command: currentCommand(`--nur ${ids.join(',')}`) })
+    steps.push({
+      kind: 'ausgefallen',
+      reason: `Diese Schwerpunkte sind ausgefallen und nicht geprüft: ${ids.join(', ')}. Den Lauf fortzusetzen ist meist günstiger, weil fertige Agents aus dem Cache kommen und die neuen Funde mit den alten gegengeprüft werden; der Befehl startet nur diese Schwerpunkte neu.`,
+      command: currentCommand(`--nur ${ids.join(',')}`),
+    })
   }
   const lensesOf = list => {
     const categories = [...new Set(list.map(f => f.category).filter(c => LENS_IDS.includes(c)))]

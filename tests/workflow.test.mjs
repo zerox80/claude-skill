@@ -1,7 +1,8 @@
-// Tests für skills/audit/workflow.js mit nachgebauten Agents: node --test tests/
+// Tests für workflows/audit-workflow.js mit nachgebauten Agents: node --test tests/
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { sep } from 'node:path'
 import { runWorkflow, runHook, WORKFLOW_PATH } from './harness.mjs'
 
 const AUDITOR = 'security-audit:auditor'
@@ -1077,4 +1078,23 @@ test('Prüfplan: höchstens 80 Code-Dateien je Bereich, größere bekommen erst 
   const subPlan = await runWorkflow({ scope: 'services/payments', plan: true }, handler({ scout: sub }))
   assert.deepEqual(subPlan.result.plan.map(a => a.path), ['services/payments/api', 'services/payments/worker'])
   assert.equal(subPlan.result.stats.planAreasOversized, 0)
+})
+
+test('Ohne args (Workflow direkt als Befehl gestartet) läuft kein Agent', async () => {
+  for (const args of [undefined, null]) {
+    const { result, calls } = await runWorkflow(args, handler())
+    assert.equal(calls.length, 0)
+    assert.equal(result.aborted, true)
+    assert.equal(result.kind, 'eingabe')
+    assert.match(result.reason, /\/security-audit:audit/)
+  }
+})
+
+test('Plugin-Workflow: liegt unter workflows/ und heißt wie die Datei', () => {
+  const src = readFileSync(WORKFLOW_PATH, 'utf8')
+  assert.match(WORKFLOW_PATH.split(sep).join('/'), /\/workflows\/audit-workflow\.js$/)
+  assert.match(src, /^export const meta = \{\s*name: 'audit-workflow',/m)
+  const skill = readFileSync(new URL('../skills/audit/SKILL.md', import.meta.url), 'utf8')
+  assert.match(skill, /`name`: `security-audit:audit-workflow`/, 'SKILL.md startet den Workflow über seinen Namen')
+  assert.doesNotMatch(skill, /^- `scriptPath`/m, 'kein scriptPath auf den Plugin-Cache')
 })

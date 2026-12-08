@@ -1,7 +1,7 @@
 // Prüft die Eval-Suite in evals/ ohne echte Agents:
 // - Aufbau der Fälle (Frontmatter, Grader, Scaffold-Skript)
 // - die Scaffold-Skripte laufen durch und bauen, was die Grader erwarten
-// - im Diff-Fall: die git-Befehle aus SKILL.md liefern Zeilenangaben, die workflow.js richtig liest
+// - im Diff-Fall: die git-Befehle aus SKILL.md liefern Zeilenangaben, die der Workflow richtig liest
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -185,7 +185,7 @@ function codeFiles(dir, rel = '') {
 test('Scaffold plan-modus baut ein Monorepo, das groß genug für den Prüfplan ist', { skip: !BASH && 'bash nicht gefunden' }, () => {
   const { dir, sh, cleanup } = scaffold('plan-modus')
   try {
-    const minFiles = Number(/const PLAN_MIN_FILES = (\d+)/.exec(readFileSync(join(root, 'skills', 'audit', 'workflow.js'), 'utf8'))[1])
+    const minFiles = Number(/const PLAN_MIN_FILES = (\d+)/.exec(readFileSync(join(root, 'workflows', 'audit-workflow.js'), 'utf8'))[1])
     const files = codeFiles(dir)
     assert.ok(files.length >= minFiles + 10, `nur ${files.length} Code-Dateien`)
     for (const area of ['services/payments/', 'services/admin/', 'services/worker/', 'web/src/', 'scripts/']) {

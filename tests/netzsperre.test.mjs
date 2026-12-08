@@ -79,8 +79,8 @@ test('Auditor ohne Netzwerk: jeder Netzwerkaufruf wird gesperrt', () => {
   assert.ok(denied(runHook(call(AUDITOR, 'WebSearch', { query: 'x', allowed_domains: ['osv.dev'] }))))
 })
 
-test('Sperr-Begründungen tragen den Marker, den workflow.js im Selbsttest erwartet', () => {
-  const workflow = readFileSync(join(root, 'skills', 'audit', 'workflow.js'), 'utf8')
+test('Sperr-Begründungen tragen den Marker, den der Workflow im Selbsttest erwartet', () => {
+  const workflow = readFileSync(join(root, 'workflows', 'audit-workflow.js'), 'utf8')
   const marker = /const LOCK_MARKER = '([^']+)'/.exec(workflow)[1]
   const url = /const LOCK_TEST_URL = '([^']+)'/.exec(workflow)[1]
   assert.equal(/const MARKER = '([^']+)'/.exec(readFileSync(HOOK, 'utf8'))[1], marker)

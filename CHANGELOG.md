@@ -1,5 +1,17 @@
 # Änderungen
 
+## 0.8.3
+
+### Start über den Namen statt über einen Dateipfad
+
+- Die Skill gab dem Workflow-Tool den Pfad zu `workflow.js` im Plugin-Cache (`~/.claude/plugins/cache/...`). Das Tool nimmt aber nur Pfade an, die es selbst geliefert hat oder die im Arbeitsverzeichnis liegen, und lehnte den Start ab. Der Ausweg, das ganze Skript (rund 1500 Zeilen) einzulesen und inline zu übergeben, war langsam, teuer und fehleranfällig.
+- Das Skript liegt jetzt als Workflow des Plugins unter `workflows/audit-workflow.js`, und die Skill startet es mit `name: "security-audit:audit-workflow"`. Inline nur noch, wenn eine ältere Claude-Code-Version den Namen nicht kennt.
+- Weil der Workflow damit auch als Befehl in der Liste steht: Ohne Argumente gestartet, prüft er nichts und verweist auf `/security-audit:audit`.
+
+### Fortsetzen nach ausgefallenen Prüfern
+
+- Trifft ein Nutzungslimit mitten im Lauf, läuft der Workflow oft zu Ende, nur ohne die Ergebnisse der betroffenen Agents. Bei ausgefallenen Prüfern schlug Claude dann einen neuen Lauf mit `--nur` vor. Jetzt bietet Claude zuerst das Fortsetzen an (`resumeFromRunId`), wie schon bei offenen Funden: Fertige Agents kommen aus dem Cache, und die Funde der nachgeholten Prüfer werden mit den übrigen gegengeprüft. Nach dem Limit reicht "weiter".
+
 ## 0.8.2
 
 - Der Prüfplan hat jetzt bis zu 12 statt 8 Bereiche (`MAX_PLAN_AREAS`). Mit höchstens 80 Code-Dateien je Bereich deckte ein Plan bisher nur etwa 640 Dateien ab, jetzt bis zu etwa 960. Was darüber hinausgeht, bleibt wie bisher außen vor, und der Plan sagt, wie viel er abdeckt.

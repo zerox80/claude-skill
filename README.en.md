@@ -95,11 +95,11 @@ A path, `--diff` (reviewers go straight to the changed lines) and `--only` make 
 
 ### Resume instead of starting over
 
-If a run stops (usage limit, stopped by hand) or findings stay open because validators failed, Claude offers to resume it: the workflow is started again with the same arguments and the `runId` of the first run (`resumeFromRunId`). Agents that had already finished come from the cache at no cost; work starts again only from the first agent that failed. This works within the same session only.
+If a run stops (usage limit, stopped by hand) or reviewers or validators failed, Claude offers to resume it: the workflow is started again with the same arguments and the `runId` of the first run (`resumeFromRunId`). Agents that had already finished come from the cache at no cost; only the failed ones run again, and their findings are validated together with the rest. After a usage limit, just write "weiter" (continue) once it has reset; in a series of areas the next area follows. This works within the same session only (`claude --resume` reopens a closed one).
 
 ## Lenses without a target
 
-7 lenses depend on technology a repo may or may not use. For each, `workflow.js` defines a criterion (`irrelevantIf`) that the scout checks with Grep and Glob:
+7 lenses depend on technology a repo may or may not use. For each, the workflow defines a criterion (`irrelevantIf`) that the scout checks with Grep and Glob:
 
 | Lens | No reviewer of its own when there is |
 | --- | --- |
@@ -194,7 +194,7 @@ npm run eval:tabelle -- evals/results/letzter-lauf.json 2026-12-08
 
 ## Customizing
 
-In `skills/audit/workflow.js`: `ALL_LENSES` (the 15 lenses), `VALIDATORS` (the 3 angles), `RUBRIC` (what counts as P0/P1), `MAX_PARALLEL`, `MIN_CONFIDENCE`, `VOTES_NEEDED`, `BATCH_SIZE`, `MAX_VALIDATED`, `MAX_FILES`, `PLAN_MIN_FILES` (40), `MAX_PLAN_AREAS` (12), `MAX_AREA_FILES` (80 code files per area), the merge distances, `SECRET_PATTERNS`, `SECURITY_SEVERITY`, `LOCK_TEST_URL` and `LOCK_MARKER` (must match `MARKER` in the hook; a test checks this), and `VERSION` (must match `.claude-plugin/plugin.json`). In `hooks/netzsperre.mjs`: `FETCH_ALLOWED` and `SEARCH_ALLOWED`.
+In `workflows/audit-workflow.js`: `ALL_LENSES` (the 15 lenses), `VALIDATORS` (the 3 angles), `RUBRIC` (what counts as P0/P1), `MAX_PARALLEL`, `MIN_CONFIDENCE`, `VOTES_NEEDED`, `BATCH_SIZE`, `MAX_VALIDATED`, `MAX_FILES`, `PLAN_MIN_FILES` (40), `MAX_PLAN_AREAS` (12), `MAX_AREA_FILES` (80 code files per area), the merge distances, `SECRET_PATTERNS`, `SECURITY_SEVERITY`, `LOCK_TEST_URL` and `LOCK_MARKER` (must match `MARKER` in the hook; a test checks this), and `VERSION` (must match `.claude-plugin/plugin.json`). In `hooks/netzsperre.mjs`: `FETCH_ALLOWED` and `SEARCH_ALLOWED`.
 
 ## Development
 
@@ -203,7 +203,7 @@ npm test
 claude plugin validate . --strict
 ```
 
-The tests run `workflow.js` with stubbed agents (no real agents, no cost) and cover parallelism, agent types, stopping without the write lock, the network lock self-test against the real hook, switching off the CVE lookup, merging, voting by id and the severity of carried reports, limits, open findings when validators fail, failure reasons, diff mode with line ranges and deleted files, lens selection and skipping, the review plan (when it appears, ranking, unsafe paths, oversized areas), suggestions for the next run, SARIF, language, masking, and input that does not quite match the expected shape (`args` as a JSON string, absolute paths, ids written differently). On top come the hook itself (started like Claude Code does, with JSON on stdin), the eval cases and the eval table script. CI runs them on Linux, Windows and macOS.
+The tests run `workflows/audit-workflow.js` with stubbed agents (no real agents, no cost) and cover parallelism, agent types, stopping without the write lock, the network lock self-test against the real hook, switching off the CVE lookup, merging, voting by id and the severity of carried reports, limits, open findings when validators fail, failure reasons, diff mode with line ranges and deleted files, lens selection and skipping, the review plan (when it appears, ranking, unsafe paths, oversized areas), suggestions for the next run, SARIF, language, masking, and input that does not quite match the expected shape (`args` as a JSON string, absolute paths, ids written differently). On top come the hook itself (started like Claude Code does, with JSON on stdin), the eval cases and the eval table script. CI runs them on Linux, Windows and macOS.
 
 ## License
 

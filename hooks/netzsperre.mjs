@@ -11,13 +11,13 @@
 // bei Plugin-Agents mit Plugin-Präfix. Plugin-Agents können laut Subagent-Doku keine eigenen hooks im
 // Frontmatter haben, deshalb ein Plugin-Hook, der jeden WebFetch- und WebSearch-Aufruf sieht.
 // Startet der Hook nicht (kein Node), lässt Claude Code den Aufruf durch. SKILL.md prüft deshalb vorher
-// node --version und schaltet den CVE-Abgleich ab, wenn das nicht klappt. Zusätzlich startet workflow.js
+// node --version und schaltet den CVE-Abgleich ab, wenn das nicht klappt. Zusätzlich startet workflows/audit-workflow.js
 // einen Selbsttest: Nur wenn eine Sperr-Begründung mit MARKER beim Agent ankommt, gibt es Netzwerk.
 import { readFileSync } from 'node:fs'
 
 const ADVISORY = 'security-audit:advisory-auditor'
 const AUDITOR = 'security-audit:auditor'
-// Muss zu LOCK_MARKER in skills/audit/workflow.js passen (ein Test prüft das)
+// Muss zu LOCK_MARKER in workflows/audit-workflow.js passen (ein Test prüft das)
 const MARKER = '[sa-netzsperre]'
 
 const FETCH_ALLOWED = [
