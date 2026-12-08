@@ -7,7 +7,11 @@
 // - security-audit:auditor: gar kein Netzwerk
 // Für alle anderen Agents und die Hauptsitzung tut der Hook nichts.
 //
-// Claude Code übergibt bei Aufrufen aus einem Subagent agent_type, bei Plugin-Agents mit Plugin-Präfix.
+// Claude Code übergibt bei Aufrufen aus einem Subagent agent_type (Hooks-Referenz, gemeinsame Eingabefelder),
+// bei Plugin-Agents mit Plugin-Präfix. Plugin-Agents können laut Subagent-Doku keine eigenen hooks im
+// Frontmatter haben, deshalb ein Plugin-Hook, der jeden WebFetch- und WebSearch-Aufruf sieht.
+// Startet der Hook nicht (kein Node), lässt Claude Code den Aufruf durch. SKILL.md prüft deshalb vorher
+// node --version und schaltet den CVE-Abgleich ab, wenn das nicht klappt.
 import { readFileSync } from 'node:fs'
 
 const ADVISORY = 'security-audit:advisory-auditor'

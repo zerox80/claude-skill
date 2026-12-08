@@ -149,18 +149,44 @@ test('Zusammenführen: gleiche Kategorie bis 5 Zeilen, andere Kategorie bis 2 Ze
   assert.ok(result.confirmed.some(f => f.category === 'authz' && f.line === 13))
 })
 
-test('Weitere Meldungen: höchstens 5 mitgeführt, von 2 Prüfern als eigenständig erkannt wird bestätigt', async () => {
+test('Weitere Meldungen: höchstens 5 mitgeführt, der Rest wird eigener Fund statt zu verschwinden', async () => {
   const near = Array.from({ length: 7 }, (_, i) => finding({ line: 10 + (i % 3), title: `Meldung ${i}`, confidence: 9 - (i ? 1 : 0) }))
-  const { result, calls } = await runWorkflow({}, handler({
+  const { result, calls, logs } = await runWorkflow({}, handler({
     findingsByLens: { injection: near },
+    // Titel statt Kennung: zählt als Rückfall auch
     vote: v => ({ isReal: false, severity: 'P2', separateIssues: v === 'impact' ? [] : ['Meldung 2'] }),
   }))
-  assert.equal(result.stats.afterMerge, 1)
-  const f = result.rejected[0]
-  assert.equal(f.reports, 7)
+  assert.equal(result.stats.afterMerge, 2)
+  const [first, second] = result.rejected
+  assert.equal(first.reports, 6)
+  assert.equal(second.reports, 1)
+  assert.equal(second.title, 'Meldung 6')
+  assert.ok(logs.some(l => l.includes('1 Meldungen an schon vollen Stellen')))
   const validatorPrompt = calls.find(c => c.label === 'validieren:impact:1').prompt
-  assert.equal((validatorPrompt.match(/"title": "Meldung/g) || []).length, 6, 'Hauptfund plus 5 weitere')
-  assert.deepEqual(f.alsoConfirmed.map(a => a.title), ['Meldung 2'])
+  assert.equal((validatorPrompt.match(/"title": "Meldung/g) || []).length, 7, 'Hauptfund mit 5 weiteren plus der übergelaufene')
+  assert.deepEqual(first.alsoConfirmed.map(a => a.title), ['Meldung 2'])
+})
+
+test('Weitere Meldungen werden über ihre Kennung bestätigt und landen im SARIF', async () => {
+  const { result, calls } = await runWorkflow({ sarif: true }, handler({
+    findingsByLens: { injection: [finding({ title: 'Haupt' }), finding({ line: 12, title: 'Zweite Lücke', confidence: 8 })] },
+    vote: v => ({ isReal: true, severity: 'P0', separateIssues: v === 'impact' ? [] : ['F1.1'] }),
+  }))
+  const prompt = calls.find(c => c.label === 'validieren:reachability:1').prompt
+  assert.match(prompt, /"id": "F1\.1"/)
+  assert.match(prompt, /trag ihre id \(z\. B\. F3\.2\) in separateIssues ein/)
+  assert.deepEqual(result.confirmed[0].alsoConfirmed.map(a => [a.id, a.title]), [['F1.1', 'Zweite Lücke']])
+  const extra = result.sarif.runs[0].results.find(r => r.properties.id === 'F1.1')
+  assert.equal(extra.properties.sameSpotAs, 'F1')
+  assert.deepEqual(extra.locations[0].physicalLocation.region, { startLine: 12 })
+})
+
+test('Eine Stimme reicht nicht, um eine weitere Meldung zu bestätigen', async () => {
+  const { result } = await runWorkflow({}, handler({
+    findingsByLens: { injection: [finding({ title: 'Haupt' }), finding({ line: 12, title: 'Zweite Lücke', confidence: 8 })] },
+    vote: v => ({ isReal: true, severity: 'P0', separateIssues: v === 'impact' ? ['F1.1'] : [] }),
+  }))
+  assert.deepEqual(result.confirmed[0].alsoConfirmed, [])
 })
 
 test('Fehlermeldung des Agent-Typs steht im Abbruch-Ergebnis', async () => {
@@ -176,7 +202,8 @@ test('Schwerpunkte auswählen: Liste oder kommagetrennt, unbekannte werden gemel
   const two = await runWorkflow({ lenses: ['injection', 'authz', 'gibtsnicht'] }, handler())
   assert.deepEqual(two.calls.map(c => c.label), ['erkunden', 'prüfen:injection', 'prüfen:authz'])
   assert.deepEqual(two.result.stats.lenses, ['injection', 'authz'])
-  assert.equal(two.result.stats.lensesSkipped, 13)
+  assert.equal(two.result.stats.lensesNotSelected, 13)
+  assert.equal(two.result.stats.lensesIrrelevant, 0)
   assert.deepEqual(two.result.stats.unknownLenses, ['gibtsnicht'])
   assert.equal(two.result.coverage.length, 2)
   assert.match(two.calls[0].prompt, /- injection: /)
@@ -394,4 +421,120 @@ test('Zeilenangaben ohne Dateiliste werden ignoriert und das wird gemeldet', asy
   assert.equal(result.stats.mode, 'full')
   assert.ok(logs.some(l => l.includes('ohne Dateiliste')))
   assert.doesNotMatch(calls[0].prompt, /x\.js/)
+})
+
+const hint = (lensId, relevant, paths = []) => ({ lensId, relevant, paths, note: `${lensId}: nichts gefunden` })
+
+test('Schwerpunkte ohne Bezug bekommen keinen Prüfer, Kernschwerpunkte und widersprüchliche Angaben schon', async () => {
+  const scout = { ...SCOUT, lensHints: [hint('xss', false), hint('infra', false), hint('injection', false), hint('ssrf', false, ['src/proxy.js']), hint('crypto', true)] }
+  const { result, calls, logs } = await runWorkflow({}, handler({ scout }))
+  const reviewers = calls.filter(c => c.label.startsWith('prüfen:')).map(c => c.label.slice('prüfen:'.length))
+  assert.equal(reviewers.length, 13)
+  assert.ok(!reviewers.includes('xss') && !reviewers.includes('infra'))
+  for (const id of ['injection', 'ssrf', 'crypto']) assert.ok(reviewers.includes(id), id)
+  assert.deepEqual(result.skippedLenses.map(s => s.id), ['xss', 'infra'])
+  assert.equal(result.skippedLenses[0].reason, 'xss: nichts gefunden')
+  assert.equal(result.stats.lensesIrrelevant, 2)
+  assert.equal(result.stats.reviewers, 13)
+  assert.equal(result.coverage.length, 15)
+  assert.equal(result.coverage.find(c => c.id === 'xss').status, 'übersprungen')
+  assert.ok(logs.some(l => l.includes('kein eigener Prüfer: xss, infra')))
+  // Die übrigen Prüfer wissen, dass für xss und infra niemand eigens sucht
+  assert.match(calls.find(c => c.label === 'prüfen:injection').prompt, /kein eigener Prüfer.*xss, infra/)
+})
+
+test('allLenses und --nur setzen das Überspringen außer Kraft, ohne Erkundung läuft alles', async () => {
+  const scout = { ...SCOUT, lensHints: [hint('xss', false), hint('ssrf', false)] }
+  const all = await runWorkflow({ allLenses: true }, handler({ scout }))
+  assert.equal(all.calls.filter(c => c.label.startsWith('prüfen:')).length, 15)
+  assert.deepEqual(all.result.skippedLenses, [])
+
+  const chosen = await runWorkflow({ lenses: ['xss', 'authz', 'ssrf'] }, handler({ scout }))
+  assert.deepEqual(chosen.calls.filter(c => c.label.startsWith('prüfen:')).map(c => c.label), ['prüfen:authz', 'prüfen:xss', 'prüfen:ssrf'])
+
+  const noScout = await runWorkflow({}, handler({ scout: () => null }))
+  assert.equal(noScout.calls.filter(c => c.label.startsWith('prüfen:')).length, 15)
+})
+
+test('Erkundung: Kriterien für "kein Bezug" nur bei überspringbaren Schwerpunkten, relevant ist Pflicht', async () => {
+  const { calls } = await runWorkflow({}, handler())
+  const scout = calls[0]
+  assert.equal((scout.prompt.match(/Kein Bezug, wenn:/g) || []).length, 7)
+  assert.match(scout.prompt, /- xss: [^\n]*\n {2}Kein Bezug, wenn:/)
+  assert.doesNotMatch(scout.prompt, /- injection: [^\n]*\n {2}Kein Bezug/)
+  assert.ok(scout.opts.schema.properties.lensHints.items.required.includes('relevant'))
+  assert.equal(scout.opts.effort, 'medium')
+})
+
+test('Zusammenführen: Abhängigkeiten nur in derselben Zeile, ohne Zeilenangabe nur bei gleichem Titel', async () => {
+  const dep = (line, title) => finding({ category: 'supply-chain', file: 'package.json', line, title, severity: 'P1' })
+  const { result } = await runWorkflow({}, handler({
+    findingsByLens: {
+      'supply-chain': [dep(10, 'lodash CVE'), dep(11, 'minimist CVE'), dep(12, 'axios CVE')],
+      infra: [finding({ category: 'infra', file: 'package.json', line: 10, title: 'postinstall lädt Skript', severity: 'P1' })],
+      secrets: [
+        finding({ category: 'secrets', file: 'config.js', line: 0, title: 'AWS-Key' }),
+        finding({ category: 'secrets', file: 'config.js', line: 0, title: 'Stripe-Key' }),
+        finding({ category: 'secrets', file: 'config.js', line: 0, title: ' aws-key ' }),
+      ],
+    },
+  }))
+  assert.equal(result.stats.rawFindings, 7)
+  assert.equal(result.stats.afterMerge, 5)
+  const pkg = result.confirmed.filter(f => f.file === 'package.json').sort((a, b) => a.line - b.line)
+  assert.deepEqual(pkg.map(f => [f.line, f.categories.join('+')]), [[10, 'supply-chain+infra'], [11, 'supply-chain'], [12, 'supply-chain']])
+  const cfg = result.confirmed.filter(f => f.file === 'config.js').map(f => [f.title, f.reports]).sort()
+  assert.deepEqual(cfg, [['AWS-Key', 2], ['Stripe-Key', 1]])
+})
+
+test('advisoryLookup: false: kein Agent mit Netzwerk, auch nicht in der Gegenprüfung', async () => {
+  const { result, calls } = await runWorkflow({ advisoryLookup: false }, handler({
+    findingsByLens: { 'supply-chain': [finding({ category: 'supply-chain', file: 'package.json', line: 3 })] },
+  }))
+  assert.ok(calls.every(c => c.agentType === AUDITOR), 'nur der Auditor ohne Netzwerk')
+  assert.equal(calls.filter(c => c.label.startsWith('validieren:')).length, 3)
+  assert.match(calls.find(c => c.label === 'prüfen:supply-chain').prompt, /Keine Netzwerkzugriffe/)
+  assert.equal(result.stats.advisoryLookup, 'abgeschaltet')
+  assert.equal(result.stats.offlineFallbacks, 0)
+})
+
+test('SARIF: nur auf Wunsch, eine Regel je Kategorie und Schwere, Pfade als URI, Geheimnisse maskiert', async () => {
+  const plain = await runWorkflow({}, handler({ findingsByLens: { injection: [finding()] } }))
+  assert.equal(plain.result.sarif, undefined)
+
+  // Ausgedachter Wert, erst zur Laufzeit zusammengesetzt (siehe Test zur Maskierung)
+  const fake = (...parts) => parts.join('')
+  const token = fake('gh', 'p_', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8')
+  const { result } = await runWorkflow({ sarif: true }, handler({
+    findingsByLens: {
+      injection: [finding({ file: 'src/mit leerzeichen.js', exploit: `Token ${token} im Header` }), finding({ file: 'b.js', line: 0 })],
+      authz: [finding({ category: 'authz', severity: 'P1', file: 'c.js', line: 7 })],
+    },
+    vote: (v, id) => ({ isReal: true, severity: id === 'F3' ? 'P1' : 'P0' }),
+  }))
+  const run = result.sarif.runs[0]
+  assert.equal(result.sarif.version, '2.1.0')
+  assert.equal(run.tool.driver.name, 'security-audit')
+  assert.deepEqual(run.tool.driver.rules.map(r => [r.id, r.properties['security-severity']]), [['injection/P0', '9.5'], ['authz/P1', '7.5']])
+  assert.equal(run.results.length, 3)
+  const first = run.results[0]
+  assert.equal(first.ruleId, 'injection/P0')
+  assert.equal(first.ruleIndex, 0)
+  assert.equal(first.level, 'error')
+  assert.equal(first.locations[0].physicalLocation.artifactLocation.uri, 'src/mit%20leerzeichen.js')
+  assert.equal(first.locations[0].physicalLocation.artifactLocation.uriBaseId, '%SRCROOT%')
+  assert.deepEqual(first.locations[0].physicalLocation.region, { startLine: 10 })
+  const noLine = run.results.find(r => r.locations[0].physicalLocation.artifactLocation.uri === 'b.js')
+  assert.equal(noLine.locations[0].physicalLocation.region, undefined)
+  assert.equal(run.results[2].ruleIndex, 1)
+  assert.ok(!JSON.stringify(result.sarif).includes(token), 'Klartext im SARIF')
+
+  const empty = await runWorkflow({ sarif: true }, handler())
+  assert.deepEqual(empty.result.sarif.runs[0].results, [])
+})
+
+test('VERSION im Workflow passt zu plugin.json', () => {
+  const version = /const VERSION = '([^']+)'/.exec(readFileSync(WORKFLOW_PATH, 'utf8'))[1]
+  const plugin = JSON.parse(readFileSync(new URL('../.claude-plugin/plugin.json', import.meta.url), 'utf8'))
+  assert.equal(version, plugin.version)
 })

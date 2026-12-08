@@ -31,7 +31,7 @@ function frontmatter(text) {
 }
 
 test('Eval-Fälle sind vollständig aufgebaut', () => {
-  assert.deepEqual(CASES.sort(), ['diff-modus', 'sauberes-repo', 'voller-check'])
+  assert.deepEqual(CASES.sort(), ['diff-modus', 'python-flask', 'sauberes-repo', 'voller-check'])
   for (const name of CASES) {
     const dir = join(EVALS, name)
     const prompt = frontmatter(readFileSync(join(dir, 'prompt.md'), 'utf8'))
@@ -96,6 +96,39 @@ test('Scaffold voller-check baut die Shop-API mit Lücken und Lockvögeln', { sk
     assert.equal(sh('git status --porcelain').trim(), '')
   } finally {
     cleanup()
+  }
+})
+
+test('Scaffold python-flask baut die Notiz-App mit Lücken und Lockvögeln, ohne Infrastruktur-Dateien', { skip: !BASH && 'bash nicht gefunden' }, () => {
+  const { dir, sh, cleanup } = scaffold('python-flask')
+  try {
+    for (const f of ['app.py', 'auth.py', 'notes.py', 'preview.py', 'version.py', 'config.py', 'templates/note.html', 'tests/test_auth.py', 'requirements.txt']) {
+      assert.ok(existsSync(join(dir, f)), f)
+    }
+    const read = f => readFileSync(join(dir, f), 'utf8')
+    assert.match(read('auth.py'), /return pickle\.loads\(base64\.b64decode\(raw\)\)/)
+    assert.match(read('notes.py'), /render_template_string\('<h1>Hallo ' \+ name/)
+    assert.match(read('preview.py'), /requests\.get\(url, timeout=5\)/)
+    assert.match(read('config.py'), /yaml\.safe_load/)
+    // Ohne diese Dateien hat der Schwerpunkt infra keinen Bezug; der Grader infra-uebersprungen hängt daran
+    for (const f of ['Dockerfile', 'docker-compose.yml', '.github', '.gitlab-ci.yml']) assert.ok(!existsSync(join(dir, f)), f)
+    assert.equal(sh('git status --porcelain').trim(), '')
+  } finally {
+    cleanup()
+  }
+})
+
+test('SARIF-Grader lesen die Datei, die SKILL.md als Standard nennt', () => {
+  const skill = readFileSync(join(root, 'skills', 'audit', 'SKILL.md'), 'utf8')
+  assert.match(skill, /`security-audit\.sarif`/)
+  const graders = readdirSync(join(EVALS, 'python-flask', 'graders')).filter(f => f.startsWith('sarif-'))
+  assert.equal(graders.length, 2)
+  for (const g of graders) {
+    const { fields } = frontmatter(readFileSync(join(EVALS, 'python-flask', 'graders', g), 'utf8'))
+    assert.equal(fields.target, '{ source: file, path: security-audit.sarif }', g)
+    // Das Muster muss als JavaScript-Regex gültig sein und auf typisches SARIF passen
+    const pattern = new RegExp(fields.pattern.replace(/^'|'$/g, ''))
+    assert.match('{ "version": "2.1.0", "runs": [{ "results": [{ "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "auth.py" } } }] }] }] }', pattern, g)
   }
 })
 

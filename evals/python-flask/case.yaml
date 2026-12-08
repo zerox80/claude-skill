@@ -1,0 +1,5 @@
+schema_version: "1.1"
+name: python-flask
+tags: [voll, python]
+context:
+  scaffold_script: fixture.sh
