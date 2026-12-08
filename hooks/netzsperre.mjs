@@ -11,14 +11,18 @@
 // bei Plugin-Agents mit Plugin-Präfix. Plugin-Agents können laut Subagent-Doku keine eigenen hooks im
 // Frontmatter haben, deshalb ein Plugin-Hook, der jeden WebFetch- und WebSearch-Aufruf sieht.
 // Startet der Hook nicht (kein Node), lässt Claude Code den Aufruf durch. SKILL.md prüft deshalb vorher
-// node --version und schaltet den CVE-Abgleich ab, wenn das nicht klappt. Zusätzlich startet workflows/audit-workflow.js
-// einen Selbsttest: Nur wenn eine Sperr-Begründung mit MARKER beim Agent ankommt, gibt es Netzwerk.
+// node und schaltet den CVE-Abgleich ab, wenn das nicht klappt. Zusätzlich startet workflows/audit-workflow.js
+// einen Selbsttest: Ein Advisory-Agent ruft https://sperrtest.invalid/<kennung> auf, und nur wenn der Beleg aus
+// lockProof() beim Agent ankommt, gibt es Netzwerk. Die Kennung erzeugt die Skill für jeden Lauf neu.
 import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 
 const ADVISORY = 'security-audit:advisory-auditor'
 const AUDITOR = 'security-audit:auditor'
 // Muss zu LOCK_MARKER in workflows/audit-workflow.js passen (ein Test prüft das)
 const MARKER = '[sa-netzsperre]'
+// Muss zu LOCK_TEST_HOST in workflows/audit-workflow.js passen (ein Test prüft das)
+const LOCK_TEST_HOST = 'sperrtest.invalid'
 
 const FETCH_ALLOWED = [
   { host: 'osv.dev' },
@@ -41,6 +45,21 @@ function fetchAllowed(url) {
   return FETCH_ALLOWED.some(rule =>
     u.hostname === rule.host && (!rule.path || u.pathname === rule.path || u.pathname.startsWith(`${rule.path}/`))
   )
+}
+
+// Beleg für den Selbsttest: die ersten 32 Hex-Zeichen von SHA-256(MARKER + kennung), nur für die Testadresse.
+// Der Workflow rechnet dasselbe nach. Den Marker allein könnte eine Datei im geprüften Repo dem Agent vorsagen,
+// den Beleg nicht: Er hängt an der Kennung des Laufs, und ausrechnen kann ihn kein Modell.
+function lockProof(url) {
+  let u
+  try {
+    u = new URL(String(url))
+  } catch {
+    return ''
+  }
+  const m = /^\/([0-9a-f]{32,64})\/?$/.exec(u.pathname)
+  if (u.hostname !== LOCK_TEST_HOST || !m) return ''
+  return createHash('sha256').update(`${MARKER}${m[1]}`).digest('hex').slice(0, 32)
 }
 
 function searchAllowed(input) {
@@ -75,11 +94,12 @@ try {
 
 const reason = decide(event)
 if (reason) {
+  const proof = event.tool_name === 'WebFetch' ? lockProof(event.tool_input && event.tool_input.url) : ''
   process.stdout.write(JSON.stringify({
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
       permissionDecision: 'deny',
-      permissionDecisionReason: `${MARKER} ${reason}`,
+      permissionDecisionReason: `${MARKER} ${proof ? `Beleg ${proof}. ` : ''}${reason}`,
     },
   }))
 }

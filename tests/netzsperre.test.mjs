@@ -2,6 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { readFileSync, existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
@@ -81,11 +82,14 @@ test('Auditor ohne Netzwerk: jeder Netzwerkaufruf wird gesperrt', () => {
 
 test('Sperr-Begründungen tragen den Marker, den der Workflow im Selbsttest erwartet', () => {
   const workflow = readFileSync(join(root, 'workflows', 'audit-workflow.js'), 'utf8')
+  const hook = readFileSync(HOOK, 'utf8')
   const marker = /const LOCK_MARKER = '([^']+)'/.exec(workflow)[1]
-  const url = /const LOCK_TEST_URL = '([^']+)'/.exec(workflow)[1]
-  assert.equal(/const MARKER = '([^']+)'/.exec(readFileSync(HOOK, 'utf8'))[1], marker)
+  const host = /const LOCK_TEST_HOST = '([^']+)'/.exec(workflow)[1]
+  assert.equal(/const MARKER = '([^']+)'/.exec(hook)[1], marker)
+  assert.equal(/const LOCK_TEST_HOST = '([^']+)'/.exec(hook)[1], host)
   // .invalid löst nie auf: Greift der Hook nicht, verlässt der Selbsttest trotzdem nichts den Rechner
-  assert.ok(new URL(url).hostname.endsWith('.invalid'), url)
+  assert.ok(host.endsWith('.invalid'), host)
+  const url = `https://${host}/${NONCE}`
   for (const out of [
     runHook(call(ADVISORY, 'WebFetch', { url, prompt: 'Titel der Seite' })),
     runHook(call(ADVISORY, 'WebSearch', { query: 'x' })),
@@ -94,6 +98,37 @@ test('Sperr-Begründungen tragen den Marker, den der Workflow im Selbsttest erwa
     assert.ok(denied(out))
     assert.ok(out.hookSpecificOutput.permissionDecisionReason.startsWith(`${marker} `), out.hookSpecificOutput.permissionDecisionReason)
   }
+})
+
+const NONCE = '0123456789abcdef0123456789abcdef'
+const proofOf = nonce => createHash('sha256').update(`[sa-netzsperre]${nonce}`).digest('hex').slice(0, 32)
+const reasonOf = out => out.hookSpecificOutput.permissionDecisionReason
+
+test('Selbsttest: Beleg aus der Kennung in der Adresse, direkt hinter dem Marker', () => {
+  for (const nonce of [NONCE, 'f'.repeat(64)]) {
+    for (const url of [`https://sperrtest.invalid/${nonce}`, `https://SPERRTEST.invalid/${nonce}/`]) {
+      const out = runHook(call(ADVISORY, 'WebFetch', { url, prompt: 'Titel der Seite' }))
+      assert.ok(reasonOf(out).startsWith(`[sa-netzsperre] Beleg ${proofOf(nonce)}. Gesperrt`), reasonOf(out))
+    }
+  }
+})
+
+test('Selbsttest: kein Beleg für andere Adressen, falsche Kennungen und WebSearch', () => {
+  for (const url of [
+    'https://sperrtest.invalid/',
+    `https://sperrtest.invalid/${NONCE.slice(0, 31)}`,
+    `https://sperrtest.invalid/${NONCE.toUpperCase()}`,
+    `https://sperrtest.invalid/${NONCE}/x`,
+    `https://sperrtest.invalid/?${NONCE}`,
+    `https://anderer.invalid/${NONCE}`,
+    `https://example.com/${NONCE}`,
+  ]) {
+    const out = runHook(call(ADVISORY, 'WebFetch', { url, prompt: 'p' }))
+    assert.ok(denied(out), url)
+    assert.doesNotMatch(reasonOf(out), /Beleg/, url)
+  }
+  const search = runHook(call(ADVISORY, 'WebSearch', { query: `https://sperrtest.invalid/${NONCE}` }))
+  assert.doesNotMatch(reasonOf(search), /Beleg/)
 })
 
 test('Unlesbare Eingabe: kein Absturz, keine Entscheidung', () => {

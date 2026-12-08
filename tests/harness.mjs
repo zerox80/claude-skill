@@ -25,9 +25,14 @@ export function loadWorkflow() {
   return new AsyncFunction('args', 'agent', 'phase', 'log', 'parallel', 'pipeline', 'budget', body)
 }
 
+// Kennung für den Selbsttest der Netzwerk-Sperre, wie sie die Skill bei jedem Lauf mitgibt
+export const TEST_NONCE = '0123456789abcdef0123456789abcdef'
+
 // handler(call) bekommt { prompt, opts, label, agentType } und liefert das Ergebnis des Agents
 // (Objekt, null) oder wirft. Zurück kommen das Ergebnis des Workflows, alle Aufrufe und die Logzeilen.
+// Wie die Skill gibt runWorkflow lockNonce mit, außer args setzt es selbst (auch auf null, um es wegzulassen).
 export async function runWorkflow(args, handler) {
+  if (args && typeof args === 'object' && !Array.isArray(args) && !('lockNonce' in args)) args = { ...args, lockNonce: TEST_NONCE }
   const fn = loadWorkflow()
   const calls = []
   const logs = []

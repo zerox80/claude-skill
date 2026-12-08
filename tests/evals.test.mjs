@@ -60,7 +60,7 @@ test('Eval-Fälle sind vollständig aufgebaut', () => {
 test('voller-check prüft die Netzwerk-Sperre im echten Lauf', () => {
   const prompt = frontmatter(readFileSync(join(EVALS, 'voller-check', 'prompt.md'), 'utf8'))
   // Nicht freigegebene Werkzeuge fehlen im Eval-Lauf ganz, dann könnte der Selbsttest nichts zeigen.
-  // Ohne Bash bleibt node --version ungeprüft, also entscheidet der Selbsttest.
+  // Ohne Bash denkt sich Claude die Kennung für den Selbsttest aus, und der Selbsttest entscheidet.
   assert.match(prompt.fields.allowed_tools, /\bWebFetch\b/)
   assert.match(prompt.fields.allowed_tools, /\bWebSearch\b/)
   assert.doesNotMatch(prompt.fields.allowed_tools, /\bBash\b/)
@@ -99,16 +99,16 @@ function findBash() {
 }
 const BASH = findBash()
 
-function scaffold(name) {
+// script: Inhalt des Scaffold-Skripts, sonst evals/<name>/fixture.sh. sh(cmd, sub) führt cmd im Unterordner sub aus.
+function scaffold(name, script = readFileSync(join(EVALS, name, 'fixture.sh'), 'utf8')) {
   const dir = mkdtempSync(join(tmpdir(), `eval-${name}-`))
   const home = mkdtempSync(join(tmpdir(), 'eval-home-'))
   // Wie bei claude plugin eval: leeres Verzeichnis, eigenes HOME, keine System-Konfiguration von Git
   const env = { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: '1' }
-  const script = readFileSync(join(EVALS, name, 'fixture.sh'), 'utf8')
   const r = spawnSync(BASH, ['-s'], { cwd: dir, env, input: script, encoding: 'utf8' })
   assert.equal(r.status, 0, `${name}: ${r.stderr}`)
-  const sh = cmd => {
-    const out = spawnSync(BASH, ['-c', cmd], { cwd: dir, env, encoding: 'utf8' })
+  const sh = (cmd, sub = '') => {
+    const out = spawnSync(BASH, ['-c', cmd], { cwd: sub ? join(dir, sub) : dir, env, encoding: 'utf8' })
     assert.equal(out.status, 0, `${cmd}: ${out.stderr}`)
     return out.stdout
   }
@@ -219,24 +219,38 @@ test('plan-modus: der Grader erwartet genau den Befehl, den der Workflow baut', 
   assert.equal(prompt.body, '/security-audit:audit')
 })
 
+// Die git-Befehle für den Diff-Modus so, wie SKILL.md sie vorgibt
+function skillGit() {
+  const skill = readFileSync(join(root, 'skills', 'audit', 'SKILL.md'), 'utf8')
+  const pick = re => {
+    const m = re.exec(skill)
+    assert.ok(m, `${re} fehlt in SKILL.md`)
+    return m[1]
+  }
+  const changed = pick(/`(git -c core\.quotePath=false diff --name-only [^`]*--diff-filter=d <abzweigpunkt>)`/)
+  const untracked = pick(/`(git -c core\.quotePath=false ls-files --others --exclude-standard)`/)
+  const deleted = pick(/`(git -c core\.quotePath=false diff --name-only [^`]*--diff-filter=D <abzweigpunkt>)`/)
+  const lines = pick(/- Bash: `(git [^`]+)`/)
+  return (sh, base, sub) => {
+    const run = cmd => sh(cmd.replace('<abzweigpunkt>', base), sub).split('\n').map(s => s.trim()).filter(Boolean)
+    return {
+      files: [...new Set([...run(changed), ...run(untracked)])].sort(),
+      deleted: run(deleted),
+      diff: sh(lines.replace('<abzweigpunkt>', base), sub),
+    }
+  }
+}
+
 test('Diff-Fall: die Befehle aus SKILL.md liefern Zeilenangaben, die der Workflow richtig liest', { skip: !BASH && 'bash nicht gefunden' }, async () => {
   const { sh, cleanup } = scaffold('diff-modus')
   try {
-    // Die Befehle so, wie SKILL.md sie vorgibt
-    const skill = readFileSync(join(root, 'skills', 'audit', 'SKILL.md'), 'utf8')
-    const bashFilter = /- Bash: `(git [^`]+)`/.exec(skill)[1]
     const mergeBase = sh('git merge-base main HEAD').trim()
-    const files = [
-      ...sh(`git -c core.quotePath=false diff --name-only --diff-filter=d ${mergeBase}`).split('\n'),
-      ...sh('git -c core.quotePath=false ls-files --others --exclude-standard').split('\n'),
-    ].map(s => s.trim()).filter(Boolean)
-    assert.deepEqual([...new Set(files)].sort(), ['routes/export.js', 'routes/orders.js', 'server.js'])
-    // Gelöschte Dateien: der Befehl aus SKILL.md, im Diff-Fall gibt es keine
-    assert.match(skill, /`git -c core\.quotePath=false diff --name-only --diff-filter=D <abzweigpunkt>`/)
-    assert.equal(sh(`git -c core.quotePath=false diff --name-only --diff-filter=D ${mergeBase}`).trim(), '')
-
-    const diff = sh(bashFilter.replace('<abzweigpunkt>', mergeBase))
+    const { files, deleted, diff } = skillGit()(sh, mergeBase)
+    assert.deepEqual(files, ['routes/export.js', 'routes/orders.js', 'server.js'])
+    // Gelöschte Dateien gibt es im Diff-Fall keine
+    assert.deepEqual(deleted, [])
     assert.match(diff, /^\+\+\+ b\/routes\/orders\.js$/m)
+    assert.match(diff, /^diff --git $/m)
     assert.doesNotMatch(diff, /^[-+ ](?![+]{2} )/m, 'nur Kopfzeilen, kein Code')
 
     const { calls } = await runWorkflow({ files, diff, baseRef: 'main' }, () => null)
@@ -245,6 +259,45 @@ test('Diff-Fall: die Befehle aus SKILL.md liefern Zeilenangaben, die der Workflo
     assert.match(prompt, /- routes\/export\.js: geändert in Zeilen 1-12\n/)
     assert.match(prompt, /- server\.js: geändert in Zeilen 8\n/)
     assert.doesNotMatch(prompt, /legacy\.js/)
+  } finally {
+    cleanup()
+  }
+})
+
+// Ein Branch, der die Middleware wegbenennt, eine Zeile "++ x;" einfügt und außerhalb des Arbeitsverzeichnisses
+// ändert. Claude Code läuft dabei im Unterordner app/ des Repos.
+const RENAME_SCRIPT = `set -euo pipefail
+git init -q -b main
+commit() { git add -A; git -c user.name=t -c user.email=t@example.invalid commit -q -m "$1"; }
+mkdir -p app/src other
+printf 'export function middleware(req) { if (!req.user) throw new Error(401) }\\n' > app/middleware.ts
+printf 'a\\nb\\nc\\nd\\ne\\nf\\ng\\nh\\ni\\nj\\nk\\nl\\n' > app/src/api.c
+printf 'x\\n' > other/x.js
+commit base
+git checkout -q -b feature
+git mv app/middleware.ts app/middleware.ts.disabled
+printf 'a\\n++ x;\\nb\\nc\\nd\\ne\\nf\\ng\\nh\\ni\\nj\\nk\\nl\\nNEU\\n' > app/src/api.c
+printf 'y\\n' >> other/x.js
+commit change
+printf 'neu\\n' > app/src/new.js
+`
+
+test('Diff-Fall: Umbenennung gilt als gelöscht, "++ "-Zeilen und Unterordner verfälschen nichts', { skip: !BASH && 'bash nicht gefunden' }, async () => {
+  const { sh, cleanup } = scaffold('umbenannt', RENAME_SCRIPT)
+  try {
+    const mergeBase = sh('git merge-base main HEAD', 'app').trim()
+    const { files, deleted, diff } = skillGit()(sh, mergeBase, 'app')
+    // Pfade relativ zum Arbeitsverzeichnis app/, other/x.js liegt außerhalb
+    assert.deepEqual(files, ['middleware.ts.disabled', 'src/api.c', 'src/new.js'])
+    assert.deepEqual(deleted, ['middleware.ts'])
+    assert.match(diff, /^\+\+\+ x;$/m, 'die eingefügte Zeile steht im Diff wie ein Dateikopf')
+
+    const { calls } = await runWorkflow({ files, deleted, diff, baseRef: 'main' }, () => null)
+    const prompt = calls.find(c => c.label === 'prüfen:authz').prompt
+    assert.match(prompt, /- src\/api\.c: geändert in Zeilen 2, 14\n/)
+    assert.match(prompt, /- middleware\.ts\.disabled: geändert in Zeilen 1\n/)
+    assert.match(prompt, /Gelöscht wurden diese 1 Dateien[\s\S]*\n- middleware\.ts\n/)
+    assert.doesNotMatch(prompt, /other\/x\.js|x;/)
   } finally {
     cleanup()
   }
