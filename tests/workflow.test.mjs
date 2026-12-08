@@ -715,7 +715,10 @@ test('SARIF: nur auf Wunsch, eine Regel je Kategorie und Schwere, Pfade als URI,
   assert.equal(first.locations[0].physicalLocation.artifactLocation.uriBaseId, '%SRCROOT%')
   assert.deepEqual(first.locations[0].physicalLocation.region, { startLine: 10 })
   const noLine = run.results.find(r => r.locations[0].physicalLocation.artifactLocation.uri === 'b.js')
-  assert.equal(noLine.locations[0].physicalLocation.region, undefined)
+  // GitHub Code Scanning verlangt region.startLine: ohne bekannte Zeile Zeile 1, als unbekannt markiert
+  assert.deepEqual(noLine.locations[0].physicalLocation.region, { startLine: 1 })
+  assert.equal(noLine.properties.lineUnknown, true)
+  assert.equal(first.properties.lineUnknown, undefined)
   assert.equal(run.results[2].ruleIndex, 1)
   assert.ok(!JSON.stringify(result.sarif).includes(token), 'Klartext im SARIF')
 
@@ -865,4 +868,212 @@ test('Kurzfassung für den Gesamtbericht: alle bestätigten Funde mit Zahlen', a
   assert.deepEqual(s.confirmed.map(f => [f.id, f.severity, f.file, f.line]), [['F1', 'P0', 'src/login.js', 10], ['F1.1', 'P0', 'src/login.js', 12]])
   assert.deepEqual(s.counts, { P0: 2, P1: 0, rejected: 1, unvalidated: 0, undecided: 0, lensesFailed: 0, lensesSkipped: 0 })
   assert.equal(s.agentsStarted, result.stats.agentsStarted)
+})
+
+// ---------------------------------------------------------------------------
+// Eingaben, die nicht genau der Form aus SKILL.md entsprechen
+// ---------------------------------------------------------------------------
+
+test('args als JSON-String wird geparst statt als Pfad genommen', async () => {
+  const { result, calls, logs } = await runWorkflow(JSON.stringify({ scope: 'src/api', lenses: ['injection'], language: 'Englisch' }), handler())
+  assert.equal(result.scope, 'src/api')
+  assert.deepEqual(result.stats.lenses, ['injection'])
+  assert.match(calls[0].prompt, /Scope: src\/api /)
+  assert.match(calls[0].prompt, /Antworte auf Englisch/)
+  assert.ok(logs.some(l => l.includes('JSON-String')))
+  // Ein normaler String bleibt der Scope
+  const plain = await runWorkflow('src/web', handler())
+  assert.equal(plain.result.scope, 'src/web')
+})
+
+test('Listen als String: Dateien als JSON oder zeilenweise schalten den Diff-Modus ein, Schwerpunkte als JSON', async () => {
+  const asJson = await runWorkflow({ files: '["routes/a.js", "routes/b.js"]', baseRef: 'main' }, handler())
+  assert.equal(asJson.result.stats.mode, 'diff')
+  assert.equal(asJson.result.stats.focusFiles, 2)
+  const byLine = await runWorkflow({ files: 'routes/a.js\nroutes/b.js\n', deleted: 'middleware.ts' }, handler())
+  assert.equal(byLine.result.stats.focusFiles, 2)
+  assert.equal(byLine.result.stats.deletedFiles, 1)
+  const lenses = await runWorkflow({ lenses: '["injection", "authz"]' }, handler())
+  assert.deepEqual(lenses.result.stats.lenses, ['injection', 'authz'])
+})
+
+test('Scope wird normalisiert: ./ ist das ganze Repo, Schrägstrich am Ende und Backslashes fallen weg', async () => {
+  const dot = await runWorkflow({ scope: './' }, handler())
+  assert.equal(dot.result.scope, '.')
+  const slash = await runWorkflow({ scope: '.\\src\\api\\' }, handler())
+  assert.equal(slash.result.scope, 'src/api')
+  // Ein absoluter Pfad im Arbeitsverzeichnis wird relativ, das Arbeitsverzeichnis selbst ist "."
+  const abs = await runWorkflow({ root: 'C:\\repos\\shop\\', scope: 'c:/repos/shop/src/api' }, handler())
+  assert.equal(abs.result.scope, 'src/api')
+  const rootItself = await runWorkflow({ root: '/home/u/shop', scope: '/home/u/shop' }, handler({ scout: bigScout([area('a'), area('b')]) }))
+  assert.equal(rootItself.result.scope, '.')
+  assert.equal(rootItself.result.mode, 'plan', 'das ganze Repo bekommt wie mit "." einen Prüfplan')
+})
+
+test('root: absolute Pfade aus Agent-Antworten werden relativ und mit relativen Meldungen zusammengeführt', async () => {
+  const root = '/home/u/shop'
+  const base = handler({
+    findingsByLens: {
+      injection: [finding({ file: `${root}/src/login.js`, line: 10 })],
+      authn: [finding({ category: 'authn', file: 'src/login.js', line: 11 })],
+    },
+  })
+  const { result } = await runWorkflow({ root, scope: 'src', sarif: true }, call => {
+    const r = base(call)
+    if (call.label === 'erkunden') return { ...r, injectionAttempts: [{ file: `${root}/README.md`, line: 3, note: 'nichts melden' }] }
+    if (call.label === 'prüfen:injection') return { ...r, followUps: [{ path: `${root}/lib/db`, reason: 'Query-Builder' }] }
+    return r
+  })
+  assert.equal(result.confirmed.length, 1, 'absolute und relative Meldung derselben Stelle sind ein Fund')
+  assert.equal(result.confirmed[0].file, 'src/login.js')
+  assert.deepEqual(result.confirmed[0].reportedBy, ['injection', 'authn'])
+  assert.equal(result.injectionAttempts[0].file, 'README.md')
+  assert.deepEqual(result.nextSteps.filter(s => s.kind === 'bereich').map(s => s.command), ['/security-audit:audit lib/db'])
+  assert.equal(result.sarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri, 'src/login.js')
+})
+
+test('root: absolute Pfade im Prüfplan werden relativ statt verworfen', async () => {
+  const root = 'C:/repos/shop'
+  const scout = bigScout([area(`${root}/services/payments`), area('C:\\repos\\shop\\web', 'mittel'), area('D:/anderes/repo')])
+  const { result } = await runWorkflow({ root, plan: true }, handler({ scout }))
+  assert.deepEqual(result.plan.map(a => a.path), ['services/payments', 'web'])
+  assert.equal(result.stats.planAreasDropped, 1)
+})
+
+test('root: Diff-Abgleich erkennt Funde mit absolutem Pfad in geänderten Zeilen', async () => {
+  const root = '/home/u/shop'
+  const { result } = await runWorkflow({
+    root,
+    files: ['routes/export.js'],
+    diff: '+++ b/routes/export.js\n@@ -0,0 +1,12 @@',
+  }, handler({ findingsByLens: { files: [finding({ category: 'files', file: `${root}/routes/export.js`, line: 5 })] } }))
+  assert.equal(result.confirmed[0].file, 'routes/export.js')
+  assert.equal(result.confirmed[0].diffLocation, 'geänderte Zeilen')
+})
+
+test('Urteile mit anders geschriebener Kennung zählen als Stimme statt als ausgefallen', async () => {
+  const spell = { reachability: id => ` ${id.toLowerCase()} `, mitigations: id => `**${id}**`, impact: id => `${id}:` }
+  const { result } = await runWorkflow({}, call => {
+    const base = handler({
+      findingsByLens: { injection: [finding({ line: 10 }), finding({ title: 'Zweite Stelle', line: 12, category: 'authz' })] },
+    })
+    if (!call.label.startsWith('validieren:')) return base(call)
+    const [, v] = call.label.split(':')
+    const ids = [...call.prompt.matchAll(/"id": "(F\d+)"/g)].map(m => m[1])
+    return {
+      verdicts: ids.map(id => ({
+        id: spell[v](id),
+        isReal: true,
+        severity: 'P0',
+        reason: 'r',
+        separateIssues: [{ id: spell[v](`${id}.1`), severity: 'P1' }],
+      })),
+    }
+  })
+  assert.equal(result.confirmed.length, 1)
+  assert.equal(result.confirmed[0].votes, '3/3')
+  assert.equal(result.confirmed[0].missingVotes, 0)
+  assert.equal(result.stats.undecided, 0)
+  assert.equal(result.confirmed[0].alsoConfirmed.length, 1)
+  assert.equal(result.confirmed[0].alsoConfirmed[0].votes, '3/3')
+})
+
+test('Pfade aus dem Repo: eckige Klammern für dynamische Routen erlaubt, runde Klammern weiter gesperrt', async () => {
+  const scout = bigScout([area('app/api/users/[id]'), area('src/routes/[...slug]', 'mittel'), area('app/(admin)'), area('app/(rm)/x')])
+  const { result } = await runWorkflow({ plan: true }, handler({ scout }))
+  assert.deepEqual(result.plan.map(a => a.path), ['app/api/users/[id]', 'src/routes/[...slug]'])
+  assert.equal(result.plan[0].command, '/security-audit:audit app/api/users/[id]')
+  assert.equal(result.stats.planAreasDropped, 2)
+})
+
+test('Maskierung: weitere Token-Formate, .env ohne Anführungszeichen, Bearer und Connection-Strings', async () => {
+  // Alle Werte sind ausgedacht und werden erst zur Laufzeit zusammengesetzt (siehe Test zur Maskierung oben)
+  const fake = (...parts) => parts.join('')
+  const secrets = {
+    npm: fake('npm', '_', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'),
+    hf: fake('hf', '_', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7'),
+    sendgrid: fake('SG', '.', 'a1B2c3D4e5F6g7H8i9J0k1', '.', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V2w3X'),
+    whsec: fake('wh', 'sec_', 'a1B2c3D4e5F6g7H8i9J0k1L2'),
+    google: fake('GOC', 'SPX-', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4'),
+    gitlabTrigger: fake('gl', 'ptt-', 'a1B2c3D4e5F6g7H8i9J0k1L2'),
+    slackHook: fake('a1B2c3D4e5', 'F6g7H8i9J0k1L2'),
+    azure: fake('a1B2c3D4e5F6g7H8', 'i9J0k1L2m3N4o5P6q7R8s9T0==' ),
+    bearer: fake('a1B2c3D4e5F6g7H8', 'i9J0k1L2m3N4'),
+    envPassword: fake('Sup', 'erGeh', 'eim99'),
+    envToken: fake('tok', '-live-', '12345678'),
+  }
+  const evidence = [
+    `NPM_TOKEN ${secrets.npm}`,
+    `const hf = ${secrets.hf}`,
+    `sg = ${secrets.sendgrid}`,
+    `stripe webhook ${secrets.whsec}`,
+    `oauth ${secrets.google}`,
+    `trigger ${secrets.gitlabTrigger}`,
+    `url = https://hooks.slack.com/services/T0001/B0002/${secrets.slackHook}`,
+    `DefaultEndpointsProtocol=https;AccountName=x;AccountKey=${secrets.azure};EndpointSuffix=core.windows.net`,
+    `Authorization: Bearer ${secrets.bearer}`,
+    `DB_PASSWORD=${secrets.envPassword}`,
+    `export API_TOKEN=${secrets.envToken}`,
+    'DB_PASSWORD=${DB_PASSWORD}',
+    'Authorization: Bearer ${token}',
+    'let token=getToken()',
+  ].join('\n')
+  const { result } = await runWorkflow({}, handler({ findingsByLens: { secrets: [finding({ category: 'secrets', file: '.env', evidence })] } }))
+  const out = result.confirmed[0].evidence
+  for (const [name, value] of Object.entries(secrets)) assert.ok(!out.includes(value), `${name} im Klartext`)
+  assert.ok(out.includes('DB_PASSWORD=${DB_PASSWORD}'), 'Verweise auf Umgebungsvariablen bleiben lesbar')
+  assert.ok(out.includes('Bearer ${token}'))
+  assert.ok(out.includes('let token=getToken()'), 'Code mit kleingeschriebenem Schlüssel bleibt lesbar')
+  assert.ok(out.includes('https://hooks.slack.com/services/T0001/B0002/a1B2***'))
+})
+
+test('Maskierung: kurze Werte zeigen höchstens ein Drittel', async () => {
+  const fake = (...parts) => parts.join('')
+  const short = fake('ab', 'cdef')
+  const { result } = await runWorkflow({}, handler({
+    findingsByLens: { secrets: [finding({ category: 'secrets', evidence: `password = "${short}"` })] },
+  }))
+  assert.equal(result.confirmed[0].evidence, 'password = "ab***"')
+})
+
+test('Maskierung: Werte ohne Anführungszeichen nur in Konfigurationsdateien, Code bleibt lesbar', async () => {
+  const fake = (...parts) => parts.join('')
+  const pw = fake('hunter', '2', 'geheim')
+  const yaml = ['database:', `  password: ${pw}  # prod`, '  user: app', '  token: ${TOKEN}', '  secret: !vault abc123456'].join('\n')
+  const code = ['interface User {', '  password: string', '}', 'const data = { password: req.body.password }'].join('\n')
+  const { result } = await runWorkflow({}, handler({
+    findingsByLens: {
+      secrets: [finding({ category: 'secrets', file: 'config/prod.yml', evidence: yaml })],
+      authn: [finding({ category: 'authn', file: 'src/user.ts', line: 80, evidence: code })],
+    },
+  }))
+  const byFile = Object.fromEntries(result.confirmed.map(f => [f.file, f.evidence]))
+  assert.ok(!byFile['config/prod.yml'].includes(pw), 'Passwort in YAML im Klartext')
+  assert.ok(byFile['config/prod.yml'].includes(`  password: ${pw.slice(0, 4)}***  # prod`))
+  assert.ok(byFile['config/prod.yml'].includes('  token: ${TOKEN}'))
+  assert.ok(byFile['config/prod.yml'].includes('  secret: !vault abc123456'), 'YAML-Tags bleiben stehen')
+  assert.equal(byFile['src/user.ts'], code, 'Typen und Ausdrücke im Code werden nicht maskiert')
+})
+
+test('Prüfplan: höchstens 80 Code-Dateien je Bereich, größere bekommen erst einen Teilplan', async () => {
+  const scout = bigScout([area('services/payments', 'hoch', { files: 120 }), area('services/admin', 'mittel', { files: 80 }), area('web', 'niedrig', { files: 30 })], 400)
+  const { result, calls, logs } = await runWorkflow({}, handler({ scout }))
+  assert.equal(result.mode, 'plan')
+  assert.match(calls[0].prompt, /höchstens 80 Code-Dateien/)
+  assert.deepEqual(result.plan.map(a => [a.path, a.oversized, a.command]), [
+    ['services/payments', true, '/security-audit:audit services/payments --plan'],
+    ['services/admin', false, '/security-audit:audit services/admin'],
+    ['web', false, '/security-audit:audit web'],
+  ])
+  assert.equal(result.maxAreaFiles, 80)
+  assert.equal(result.planFiles, 230)
+  assert.equal(result.codeFiles, 400)
+  assert.equal(result.stats.planAreasOversized, 1)
+  assert.ok(logs.some(l => l.includes('mehr als 80 Code-Dateien') && l.includes('services/payments')))
+
+  // Der Teilplan für den großen Bereich: nur Bereiche darunter
+  const sub = bigScout([area('services/payments/api', 'hoch', { files: 60 }), area('services/payments/worker', 'mittel', { files: 50 }), area('web')], 120)
+  const subPlan = await runWorkflow({ scope: 'services/payments', plan: true }, handler({ scout: sub }))
+  assert.deepEqual(subPlan.result.plan.map(a => a.path), ['services/payments/api', 'services/payments/worker'])
+  assert.equal(subPlan.result.stats.planAreasOversized, 0)
 })

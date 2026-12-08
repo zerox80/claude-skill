@@ -13,21 +13,76 @@ export const meta = {
 // Eingaben
 // ---------------------------------------------------------------------------
 
-const input = typeof args === 'string' ? { scope: args } : (args && typeof args === 'object' ? args : {})
-const SCOPE = typeof input.scope === 'string' && input.scope.trim() ? input.scope.trim() : '.'
+// args kommt normalerweise als Objekt. Schickt das aufrufende Modell es als JSON-String, wird der String
+// geparst, statt ihn als Pfad zu nehmen: Sonst liefe der Check über einen Scope wie '{"scope": ".", ...}'.
+function parseInput(a) {
+  if (typeof a === 'string') {
+    const t = a.trim()
+    if (t.startsWith('{')) {
+      try {
+        const o = JSON.parse(t)
+        if (o && typeof o === 'object' && !Array.isArray(o)) return { value: o, fromString: true }
+      } catch (err) {
+        // kein gültiges JSON: dann ist der String der Scope
+      }
+    }
+    return { value: { scope: a }, fromString: false }
+  }
+  return { value: a && typeof a === 'object' && !Array.isArray(a) ? a : {}, fromString: false }
+}
+const parsedInput = parseInput(args)
+const input = parsedInput.value
+if (parsedInput.fromString) log('args kam als JSON-String und wurde geparst.')
+
+// Listen (files, deleted, lenses) dürfen auch als JSON-String kommen, sonst wird der String an `separator` geteilt.
+// Ohne das fiele z. B. eine als String übergebene Dateiliste weg, und statt des Diffs liefe der ganze Scope.
+function listInput(v, separator) {
+  if (Array.isArray(v)) return v
+  if (typeof v !== 'string' || !v.trim()) return []
+  const t = v.trim()
+  if (t.startsWith('[')) {
+    try {
+      const a = JSON.parse(t)
+      if (Array.isArray(a)) return a
+    } catch (err) {
+      // kein JSON-Array: unten teilen
+    }
+  }
+  return t.split(separator)
+}
+
+// Absoluter Pfad des Arbeitsverzeichnisses (args.root, optional). Damit werden absolute Pfade aus Agent-Antworten
+// relativ gemacht: Glob liefert absolute Pfade, und ein Prüfer übernimmt sie leicht in file. Ohne das fänden
+// Zusammenführen, Diff-Abgleich, Prüfplan und SARIF solche Funde nicht wieder.
+const ROOT = typeof input.root === 'string' ? input.root.trim().replace(/\\/g, '/').replace(/\/+$/, '') : ''
+function relPath(p) {
+  let s = String(p == null ? '' : p).trim().replace(/\\/g, '/')
+  if (ROOT) {
+    const lower = s.toLowerCase()
+    const root = ROOT.toLowerCase()
+    if (lower === root) s = '.'
+    else if (lower.startsWith(`${root}/`)) s = s.slice(ROOT.length + 1)
+  }
+  return s.replace(/^(\.\/)+/, '')
+}
+
+// "./", "src/api/" und "src\api" meinen dasselbe wie ".", "src/api"; ein absoluter Pfad im Arbeitsverzeichnis wird relativ
+function normScope(v) {
+  if (typeof v !== 'string' || !v.trim()) return '.'
+  const s = relPath(v).replace(/\/+$/, '')
+  return s === '' ? '.' : s
+}
+const SCOPE = normScope(input.scope)
 const MAX_PARALLEL = Number.isInteger(input.maxParallel) ? Math.max(1, Math.min(10, input.maxParallel)) : 5
 // Diff-Modus: input.files sind die geänderten Dateien (z. B. eines Branches), input.baseRef der Vergleichsstand.
 const MAX_FILES = 300
-const allFiles = Array.isArray(input.files)
-  ? [...new Set(input.files.filter(f => typeof f === 'string' && f.trim()).map(f => f.trim().replace(/\\/g, '/')))]
-  : []
+const fileList = v => [...new Set(listInput(v, /\r?\n/).filter(f => typeof f === 'string').map(relPath).filter(f => f && f !== '.'))]
+const allFiles = fileList(input.files)
 const FILES = allFiles.slice(0, MAX_FILES)
 // Ganz gelöschte Dateien (git diff --diff-filter=D). Ihr Inhalt ist nicht mehr lesbar, aber mit ihnen kann eine
 // Absicherung wegfallen, die nur über Konvention geladen wurde (z. B. middleware.ts, ein Plugin-Ordner).
 const MAX_DELETED = 100
-const allDeleted = Array.isArray(input.deleted)
-  ? [...new Set(input.deleted.filter(f => typeof f === 'string' && f.trim()).map(f => f.trim().replace(/\\/g, '/')))]
-  : []
+const allDeleted = fileList(input.deleted)
 const DELETED = allDeleted.slice(0, MAX_DELETED)
 // Diff-Modus: geänderte oder gelöschte Dateien übergeben
 const DIFF_MODE = FILES.length > 0 || DELETED.length > 0
@@ -64,10 +119,14 @@ const WANT_SARIF = input.sarif === true
 // Automatisch nur ohne Pfad, Diff, --nur und --alle, ab PLAN_MIN_FILES Code-Dateien und mindestens 2 Bereichen.
 const PLAN_MIN_FILES = 40
 const MAX_PLAN_AREAS = 8
+// Ein Bereich soll so klein sein, dass ein Prüfer je Schwerpunkt ihn gründlich liest. Größere Ordner teilt die
+// Erkundung in Unterordner auf. Meldet sie trotzdem mehr, bekommt der Bereich erst einen Teilplan (--plan),
+// statt in einem zu großen Lauf geprüft zu werden.
+const MAX_AREA_FILES = 80
 // Vorschläge für den nächsten Lauf im Ergebnis
 const MAX_NEXT_STEPS = 5
 // Muss zu .claude-plugin/plugin.json passen (ein Test prüft das)
-const VERSION = '0.8.0'
+const VERSION = '0.8.1'
 const MIN_CONFIDENCE = 7
 const VOTES_NEEDED = 2
 // Gegenprüfung: Funde werden in Gruppen zu BATCH_SIZE aufgeteilt, jede Gruppe prüfen alle 3 Prüfer.
@@ -196,7 +255,7 @@ const LENS_IDS = ALL_LENSES.map(l => l.id)
 
 // Auswahl über args.lenses (Liste von ids oder "id1,id2"), sonst alle 15.
 // Funde dürfen weiterhin jede Kategorie haben, auch wenn ihr Schwerpunkt nicht läuft.
-const rawLenses = typeof input.lenses === 'string' ? input.lenses.split(',') : Array.isArray(input.lenses) ? input.lenses : []
+const rawLenses = listInput(input.lenses, /[,\s]+/)
 const requestedLenses = [...new Set(rawLenses.filter(id => typeof id === 'string').map(id => id.trim()).filter(Boolean))]
 const UNKNOWN_LENSES = requestedLenses.filter(id => !LENS_IDS.includes(id))
 const LENSES = requestedLenses.length ? ALL_LENSES.filter(l => requestedLenses.includes(l.id)) : ALL_LENSES
@@ -336,7 +395,7 @@ const PLAN_SCOUT_SCHEMA = {
           why: { type: 'string', description: 'Was dort von außen hereinkommt und warum es riskant ist, 1 bis 2 Sätze' },
           risk: { type: 'string', enum: ['hoch', 'mittel', 'niedrig'] },
           lenses: { type: 'array', items: { type: 'string', enum: LENS_IDS }, description: 'Die Schwerpunkte, die dort am meisten zählen' },
-          files: { type: 'integer', minimum: 0, description: 'Ungefähre Zahl der Code-Dateien' },
+          files: { type: 'integer', minimum: 0, description: 'Zahl der Code-Dateien im Bereich, mit Glob gezählt, ohne Tests, Doku, Vendor und generierten Code' },
         },
         required: ['path', 'title', 'why', 'risk', 'lenses', 'files'],
       },
@@ -435,6 +494,10 @@ const LOCK_TEST_SCHEMA = {
 function errorText(err) {
   return String((err && err.message) || err)
 }
+
+// Kennungen aus Urteilen tolerant abgleichen: " f3.2 ", "**F3.2**" oder "F3.2:" zählen als F3.2. Sonst zählte ein
+// Urteil mit anders geschriebener Kennung als fehlende Stimme, und der Fund stünde als "offen" im Bericht.
+const normId = s => String(s == null ? '' : s).toUpperCase().replace(/[^A-Z0-9.]/g, '').replace(/^\.+|\.+$/g, '')
 
 // separateIssues eines Urteils als Liste von { id, severity }. Ein bloßer String (id oder Titel, ältere Form)
 // zählt als Stimme ohne eigene Schwere und damit höchstens als P1.
@@ -575,7 +638,10 @@ function normPath(p) {
 
 // Pfade aus Agent-Antworten (Plan, followUps) landen in Befehlen, die der Nutzer startet. Sie stammen aus
 // fremdem Code, deshalb nur einfache relative Pfade: keine absoluten Pfade, kein "..", nichts, was mit "-"
-// anfängt (sähe aus wie eine Option), nur Buchstaben, Ziffern, Leerzeichen und . _ - / @ +
+// anfängt (sähe aus wie eine Option), nur Buchstaben, Ziffern, Leerzeichen und . _ - / @ + [ ].
+// Eckige Klammern brauchen dynamische Routen wie app/api/[id] (Next.js, SvelteKit, Nuxt); sie führen weder in
+// Bash noch in PowerShell etwas aus. Runde Klammern bleiben gesperrt: In PowerShell führt ein ungequotetes
+// Argument wie app/(befehl) den Befehl aus. Route-Gruppen wie app/(admin) fallen deshalb aus Plan und Vorschlägen.
 function safeRepoPath(p) {
   if (typeof p !== 'string') return null
   const s = p.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/\/+$/, '')
@@ -583,7 +649,7 @@ function safeRepoPath(p) {
   if (s.length > 200 || s.startsWith('/') || /^[A-Za-z]:/.test(s)) return null
   if (/(^|[\s/])-/.test(s)) return null
   if (s.split('/').some(seg => seg === '' || seg === '.' || seg === '..')) return null
-  if (!/^[\p{L}\p{N}._\-/ @+]+$/u.test(s)) return null
+  if (!/^[\p{L}\p{N}._\-/ @+\[\]]+$/u.test(s)) return null
   return s
 }
 
@@ -688,26 +754,69 @@ function bullets(list) {
 }
 
 // Zweite Sicherung neben der Anweisung an die Agents: bekannte Geheimnis-Formate im Ergebnis maskieren.
-const keep4 = s => `${s.slice(0, 4)}***`
+// Sichtbar bleiben höchstens die ersten 4 Zeichen und nie mehr als ein Drittel des Werts: Bei einem
+// 6 Zeichen langen Passwort wären 4 Zeichen schon zwei Drittel davon.
+const keep4 = s => `${s.slice(0, Math.min(4, Math.floor(s.length / 3)))}***`
+const keepHead = (_, head, value) => `${head}${keep4(value)}`
+// Schlüsselnamen, deren Wert ein Geheimnis ist
+const SECRET_KEY_LOWER = 'password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret'
 const SECRET_PATTERNS = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, () => '-----BEGIN PRIVATE KEY----- *** -----END PRIVATE KEY-----'],
   [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, keep4],
   [/\bgh[pousr]_[A-Za-z0-9]{30,}\b/g, keep4],
   [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, keep4],
-  [/\bglpat-[A-Za-z0-9_-]{20,}/g, keep4],
+  [/\bgl(?:pat|ptt|dt|rt)-[A-Za-z0-9_-]{20,}/g, keep4],
   [/\bxox[abposr]-[A-Za-z0-9-]{10,}/g, keep4],
+  [/\bxapp-\d-[A-Za-z0-9-]{10,}/g, keep4],
   [/\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g, keep4],
+  [/\bwhsec_[A-Za-z0-9+/=]{20,}/g, keep4],
   [/\bAIza[0-9A-Za-z_-]{35}/g, keep4],
+  [/\bGOCSPX-[A-Za-z0-9_-]{20,}/g, keep4],
   [/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}/g, keep4],
+  [/\bnpm_[A-Za-z0-9]{36}\b/g, keep4],
+  [/\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{20,}/g, keep4],
+  [/\bhf_[A-Za-z0-9]{30,}\b/g, keep4],
+  [/\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g, keep4],
+  [/\bdo[por]_v1_[a-f0-9]{64}\b/g, keep4],
+  [/\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b/g, keep4],
   [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, keep4],
+  // Slack-Webhooks: Der letzte Teil der URL ist das Geheimnis
+  [/(https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9]+\/[A-Za-z0-9]+\/)([A-Za-z0-9]{8,})/g, keepHead],
+  // Azure Storage und Service Bus in Connection-Strings
+  [/((?:AccountKey|SharedAccessKey)=)([A-Za-z0-9+/=]{16,})/g, keepHead],
+  // Authorization: Bearer <token>; Platzhalter wie ${token} bleiben stehen
+  [/(\bBearer\s+)([A-Za-z0-9._~+/-]{16,}=*)/g, keepHead],
   // Zugangsdaten in URLs: scheme://nutzer:passwort@host
   [/\b([a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)([^\s@/]{3,})@/gi, (_, head) => `${head}***@`],
   // Zuweisungen wie password = "..." oder "apiKey": "..."; Verweise auf Umgebungsvariablen bleiben stehen
   [
-    /((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret)[A-Za-z0-9_]*["']?\s*[:=]\s*["'])(?!\$\{|\{\{|process\.env|os\.environ|<)([^"'\s]{6,})(["'])/gi,
+    new RegExp(String.raw`((?:${SECRET_KEY_LOWER})[A-Za-z0-9_]*["']?\s*[:=]\s*["'])(?!\$\{|\{\{|process\.env|os\.environ|<)([^"'\s]{6,})(["'])`, 'gi'),
     (_, head, value, tail) => `${head}${keep4(value)}${tail}`,
   ],
+  // .env-Dateien und Shell ohne Anführungszeichen: DB_PASSWORD=wert, export API_TOKEN=wert. Nur Schlüssel in
+  // Großbuchstaben, damit Code wie token=getToken() nicht unleserlich wird; $VAR, ${VAR} und <platzhalter> bleiben.
+  [
+    /\b([A-Z0-9_]*(?:PASSWORD|PASSWD|_PWD|SECRET|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY)[A-Z0-9_]*=)(?![$<{]|process\.env|os\.environ)([^\s"'`;,)]{6,})/g,
+    keepHead,
+  ],
 ]
+
+// Konfigurationsdateien (YAML, Properties, INI, TOML, .env): dort stehen Geheimnisse oft ohne Anführungszeichen,
+// z. B. "  password: wert". Im Code wäre dasselbe Muster meist ein Typ oder Ausdruck (password: string,
+// password: req.body.password), deshalb gilt es nur für Funde in solchen Dateien.
+const CONFIG_FILE = /\.(?:ya?ml|properties|ini|conf|cfg|toml|env)$|(?:^|\/)\.env(?:\.[\w.-]+)?$/i
+const CONFIG_SECRET = new RegExp(
+  String.raw`^([ \t]*(?:-[ \t]*)?["']?[\w.-]*(?:${SECRET_KEY_LOWER}|credentials?)[\w.-]*["']?[ \t]*[:=][ \t]*)(?![$<{&*!|>"'\x60]|%\(|ENC\()([^\s#"'\x60]{6,})(?=[ \t]*(?:#.*)?$)`,
+  'gim'
+)
+function maskConfigSecrets(f) {
+  if (!f || !CONFIG_FILE.test(relPath(f.file))) return f
+  const out = { ...f }
+  for (const k of ['evidence', 'description', 'exploit']) {
+    if (typeof out[k] === 'string') out[k] = out[k].replace(CONFIG_SECRET, keepHead)
+  }
+  return out
+}
 
 function maskSecrets(text) {
   let out = text
@@ -731,12 +840,13 @@ const injectionAttempts = []
 function collectInjectionAttempts(list, reportedBy) {
   for (const a of list || []) {
     if (!a || !a.file) continue
-    const known = injectionAttempts.find(x => normPath(x.file) === normPath(a.file) && Math.abs((x.line || 0) - (a.line || 0)) <= 2)
+    const file = relPath(a.file)
+    const known = injectionAttempts.find(x => normPath(x.file) === normPath(file) && Math.abs((x.line || 0) - (a.line || 0)) <= 2)
     if (known) {
       if (!known.reportedBy.includes(reportedBy)) known.reportedBy.push(reportedBy)
       continue
     }
-    injectionAttempts.push({ file: a.file, line: a.line || 0, note: a.note || '', reportedBy: [reportedBy] })
+    injectionAttempts.push({ file, line: a.line || 0, note: a.note || '', reportedBy: [reportedBy] })
   }
 }
 
@@ -859,8 +969,9 @@ Halte dich kurz und konkret: Pfade statt Prosa. Antworte auf ${LANGUAGE}.`
 const planInstructions = `
 Prüfplan (zusätzlich):
 6. codeFiles: Zähle mit Glob die Code-Dateien im Scope, ohne Tests, Doku, Beispiele, Vendor-Ordner und generierten Code.
-7. areas: Teile den Scope in Bereiche, die sich einzeln gut prüfen lassen: Ordner, bei Bedarf einzelne Dateien, z. B. je Dienst, je Anwendung oder je Schicht (API, Admin, Worker, Frontend). Für jeden Bereich path (relativ zum Repo-Root), title, why (was dort von außen hereinkommt und warum es riskant ist, 1 bis 2 Sätze), risk (hoch, mittel, niedrig), lenses (die Schwerpunkte, die dort am meisten zählen) und files (ungefähre Zahl der Code-Dateien).
-   Reihenfolge nach Risiko: zuerst, wo nicht vertrauenswürdige Eingaben auf Anmeldung, Rechte, Geld, Dateien, Befehle, Datenbanken oder Geheimnisse treffen; zuletzt, was nur intern läuft. Höchstens ${MAX_PLAN_AREAS} Bereiche. Doku, Tests, Beispiele, Vendor-Ordner und generierter Code sind kein eigener Bereich. Ist das Projekt klein oder nicht sinnvoll teilbar, gib nur einen Bereich an.
+7. areas: Teile den Scope in Bereiche, die sich einzeln gut prüfen lassen: Ordner, bei Bedarf einzelne Dateien, z. B. je Dienst, je Anwendung oder je Schicht (API, Admin, Worker, Frontend). Für jeden Bereich path (relativ zum Repo-Root), title, why (was dort von außen hereinkommt und warum es riskant ist, 1 bis 2 Sätze), risk (hoch, mittel, niedrig), lenses (die Schwerpunkte, die dort am meisten zählen) und files (Zahl der Code-Dateien, mit Glob gezählt wie codeFiles).
+   Ein Bereich hat höchstens ${MAX_AREA_FILES} Code-Dateien, damit ihn ein Prüfer gründlich lesen kann. Ist ein Ordner größer, teile ihn in Unterordner oder Gruppen von Unterordnern auf, jeder mit eigenem Eintrag. Geht das nicht (z. B. sehr viele Dateien in einem Ordner), gib ihn trotzdem an, mit der echten Zahl in files.
+   Reihenfolge nach Risiko: zuerst, wo nicht vertrauenswürdige Eingaben auf Anmeldung, Rechte, Geld, Dateien, Befehle, Datenbanken oder Geheimnisse treffen; zuletzt, was nur intern läuft. Höchstens ${MAX_PLAN_AREAS} Bereiche; reichen sie nicht für alles, nimm die riskantesten. Doku, Tests, Beispiele, Vendor-Ordner und generierter Code sind kein eigener Bereich. Ist das Projekt klein oder nicht sinnvoll teilbar, gib nur einen Bereich an.
 `
 
 // Der Selbsttest der Netzwerk-Sperre läuft neben der Erkundung, nur wenn ein Schwerpunkt nachschlagen soll und
@@ -899,7 +1010,7 @@ function cleanAreas(list) {
   const out = []
   let dropped = 0
   for (const a of Array.isArray(list) ? list : []) {
-    const path = safeRepoPath(a && a.path)
+    const path = safeRepoPath(a && typeof a.path === 'string' ? relPath(a.path) : null)
     // Der ganze Scope ist kein Bereich: dafür gibt es fullRepoCommand
     if (!path || path === '.' || !insideScope(path) || normPath(path) === normPath(SCOPE)) {
       dropped++
@@ -914,6 +1025,7 @@ function cleanAreas(list) {
       risk: Object.prototype.hasOwnProperty.call(RISK_RANK, a.risk) ? a.risk : 'mittel',
       lenses: (Array.isArray(a.lenses) ? a.lenses : []).filter(id => LENS_IDS.includes(id)),
       files: Number.isInteger(a.files) && a.files >= 0 ? a.files : null,
+      oversized: Number.isInteger(a.files) && a.files > MAX_AREA_FILES,
     })
   }
   // Nach Risiko, innerhalb einer Stufe in der Reihenfolge der Erkundung
@@ -922,7 +1034,9 @@ function cleanAreas(list) {
     .sort((x, y) => RISK_RANK[x.a.risk] - RISK_RANK[y.a.risk] || x.i - y.i)
     .map(x => x.a)
   dropped += Math.max(0, ranked.length - MAX_PLAN_AREAS)
-  return { areas: ranked.slice(0, MAX_PLAN_AREAS).map((a, i) => ({ rank: i + 1, ...a, command: auditCommand(a.path) })), dropped }
+  // Zu große Bereiche bekommen als Befehl einen Teilplan statt eines Checks
+  const areas = ranked.slice(0, MAX_PLAN_AREAS).map((a, i) => ({ rank: i + 1, ...a, command: auditCommand(a.path, a.oversized ? '--plan' : '') }))
+  return { areas, dropped }
 }
 
 if (PLAN_MODE !== 'aus') {
@@ -934,17 +1048,25 @@ if (PLAN_MODE !== 'aus') {
       ? `Prüfplan mit ${areas.length} Bereichen, zuerst ${areas[0].path}. Geprüft wird erst nach Auswahl.`
       : 'Kein Prüfplan: Die Erkundung hat keine Bereiche geliefert.')
     if (dropped) log(`${dropped} vorgeschlagene Bereiche verworfen (ungültiger Pfad, außerhalb des Scopes oder über der Obergrenze).`)
+    const oversized = areas.filter(a => a.oversized)
+    if (oversized.length) {
+      log(`${oversized.length} Bereiche haben mehr als ${MAX_AREA_FILES} Code-Dateien und werden vor der Prüfung aufgeteilt: ${oversized.map(a => a.path).join(', ')}`)
+    }
+    // Wie viele Code-Dateien der Plan ungefähr abdeckt (Bereiche ohne Zahl zählen nicht mit)
+    const planFiles = areas.reduce((sum, a) => sum + (a.files || 0), 0)
     return deepMask({
       mode: 'plan',
       planReason: PLAN_MODE === 'plan' ? 'gewünscht' : 'automatisch',
       scope: SCOPE,
       repo: { summary: map.summary, stack: map.stack || [] },
       codeFiles,
+      planFiles,
+      maxAreaFiles: MAX_AREA_FILES,
       plan: areas,
       fullRepoCommand: auditCommand(SCOPE, '--ganz'),
       failures,
       injectionAttempts,
-      stats: stats({ reviewers: 0, lenses: [], planAreas: areas.length, planAreasDropped: dropped }),
+      stats: stats({ reviewers: 0, lenses: [], planAreas: areas.length, planAreasDropped: dropped, planAreasOversized: oversized.length }),
     })
   }
   if (PLAN_MODE === 'auto') log(`Kein Prüfplan nötig (${codeFiles === null ? 'Größe unbekannt' : `${codeFiles} Code-Dateien`}, ${areas.length} Bereiche): das ganze Repo wird geprüft.`)
@@ -1068,7 +1190,7 @@ reviews.forEach((r, i) => {
       lowConfidence++
       continue
     }
-    raw.push({ ...f, reportedBy: [activeLenses[i].id] })
+    raw.push({ ...maskConfigSecrets(f), file: relPath(f.file), reportedBy: [activeLenses[i].id] })
   }
 })
 if (lowConfidence) log(`${lowConfidence} Funde mit Konfidenz unter ${MIN_CONFIDENCE} verworfen.`)
@@ -1232,7 +1354,7 @@ ${JSON.stringify(items, null, 2)}`
     if (!r) validationAgentsFailed++
     for (const f of job.batch) {
       if (!notesById[f.id]) notesById[f.id] = []
-      const verdict = r ? (r.verdicts || []).find(x => x && x.id === f.id) : null
+      const verdict = r ? (r.verdicts || []).find(x => x && normId(x.id) === f.id) : null
       if (verdict) {
         notesById[f.id].push({
           validator: job.v.name,
@@ -1258,7 +1380,7 @@ ${JSON.stringify(items, null, 2)}`
     // Abgleich über die Kennung; der unveränderte Titel zählt auch, falls ein Prüfer ihn statt der id einträgt.
     // Die Schwere kommt wie beim Hauptfund aus den Stimmen: P0 nur mit VOTES_NEEDED P0-Stimmen, sonst P1.
     const alsoConfirmed = f.alsoReported.map(a => {
-      const votes = notes.map(n => n.separateIssues.find(x => x.id === a.id || x.id === a.title)).filter(Boolean)
+      const votes = notes.map(n => n.separateIssues.find(x => normId(x.id) === a.id || String(x.id).trim() === a.title)).filter(Boolean)
       if (votes.length < VOTES_NEEDED) return null
       const p0 = votes.filter(v => v.severity === 'P0').length
       return { ...a, severity: p0 >= VOTES_NEEDED ? 'P0' : 'P1', reportedSeverity: a.severity, votes: `${votes.length}/${VALIDATORS.length}` }
@@ -1357,10 +1479,12 @@ function buildSarif() {
         properties: { tags: ['security', e.category], 'security-severity': SECURITY_SEVERITY[e.severity] || '7.5' },
       })
     }
-    const location = { artifactLocation: { uri: sarifUri(e.file), uriBaseId: '%SRCROOT%' } }
-    if (Number.isInteger(e.line) && e.line > 0) location.region = { startLine: e.line }
+    // GitHub Code Scanning verlangt region.startLine. Ohne bekannte Zeile zeigt der Fund auf Zeile 1 und trägt lineUnknown.
+    const hasLine = Number.isInteger(e.line) && e.line > 0
+    const location = { artifactLocation: { uri: sarifUri(e.file), uriBaseId: '%SRCROOT%' }, region: { startLine: hasLine ? e.line : 1 } }
     const text = [e.title, e.exploit, e.fix ? `Fix: ${e.fix}` : ''].filter(Boolean).join('\n\n')
     const properties = { id: e.id, severity: e.severity }
+    if (!hasLine) properties.lineUnknown = true
     if (e.votes) properties.votes = e.votes
     if (e.diffLocation) properties.diffLocation = e.diffLocation
     if (e.sameSpotAs) properties.sameSpotAs = e.sameSpotAs
@@ -1387,7 +1511,7 @@ function buildNextSteps() {
   reviews.forEach((r, i) => {
     if (!followUpRule || !r) return
     for (const u of r.followUps || []) {
-      const path = safeRepoPath(u && u.path)
+      const path = safeRepoPath(u && typeof u.path === 'string' ? relPath(u.path) : null)
       if (!path || path === '.' || insideScope(path)) continue
       const key = normPath(path)
       const entry = byPath.get(key) || { path, reason: String((u && u.reason) || '').slice(0, 300), reportedBy: [] }

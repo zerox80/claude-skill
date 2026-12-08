@@ -1,5 +1,35 @@
 # Änderungen
 
+## 0.8.1
+
+### Prüfplan: höchstens 80 Dateien je Bereich
+
+- Die Erkundung bekommt jetzt eine Obergrenze von 80 Code-Dateien je Bereich (`MAX_AREA_FILES`) und teilt größere Ordner in Unterordner auf. Bisher konnte ein Bereich wie `services/` mit mehreren hundert Dateien im Plan landen, und ein Prüfer je Schwerpunkt las ihn dann so oberflächlich wie ein ganzes Repo.
+- Meldet die Erkundung trotzdem mehr, steht der Bereich mit `oversized: true` und dem Befehl `--plan` im Plan. In der Reihe macht Claude dann erst einen Teilplan für diesen Ordner und prüft dessen Bereiche an seiner Stelle, eine Ebene tief.
+- Neu im Plan: `planFiles` (wie viele Code-Dateien die Bereiche ungefähr abdecken), `maxAreaFiles` und `stats.planAreasOversized`. Der Bericht sagt, wenn der Plan deutlich weniger Dateien abdeckt, als das Repo hat.
+
+### Eingaben, die nicht genau der erwarteten Form entsprechen
+
+- Kam `args` als JSON-String statt als Objekt, nahm der Workflow den ganzen String als Pfad, und der Check lief über einen Scope wie `{"scope": ".", ...}`. Jetzt wird der String geparst. Genauso Listen: `files` und `deleted` als JSON-String oder zeilenweise, `lenses` als JSON-String. Vorher fiel eine Dateiliste als String stillschweigend weg, und statt des Diffs lief das ganze Repo.
+- Der Scope wird normalisiert: `./` ist das ganze Repo (mit Prüfplan wie bei `.`), `src/api/` und `srcpi` werden zu `src/api`.
+- Neues Argument `root` (der absolute Pfad des Arbeitsverzeichnisses, von `SKILL.md` übergeben). Damit werden absolute Pfade aus den Antworten der Agents relativ: in Funden, Anweisungen an KI-Prüfer, `followUps` und Bereichen des Plans. Bisher wurde dieselbe Lücke mit absolutem und relativem Pfad zweimal gegengeprüft, im Diff-Modus als "außerhalb der Änderungen" eingestuft und im SARIF mit absolutem Pfad unter `%SRCROOT%` geschrieben; Bereiche mit absolutem Pfad fielen aus dem Plan.
+- Urteile der Gegenprüfer werden auch mit anders geschriebener Kennung zugeordnet (` f3 `, `**F3**`, `F3:`). Vorher zählte so ein Urteil als fehlende Stimme, und der Fund stand als "offen" im Bericht, obwohl kein Prüfer ausgefallen war.
+
+### Maskierung
+
+- Neue Formate: npm-, PyPI-, Hugging-Face-, SendGrid-, DigitalOcean- und Shopify-Tokens, Stripe-Webhook-Secrets, Google-OAuth-Client-Secrets, weitere GitLab-Tokens, Slack-App-Tokens und -Webhooks, Azure-Connection-Strings (`AccountKey=`, `SharedAccessKey=`) und `Bearer`-Header.
+- Werte ohne Anführungszeichen: `.env`- und Shell-Zeilen wie `DB_PASSWORD=...` oder `export API_TOKEN=...` (Schlüssel in Großbuchstaben) und in Konfigurationsdateien (YAML, INI, TOML, Properties, `.env`) Zeilen wie `password: ...`. Bisher wurden nur Werte in Anführungszeichen erkannt. Im Code bleibt `password: string` oder `password: req.body.password` lesbar.
+- Sichtbar bleiben höchstens die ersten 4 Zeichen und nie mehr als ein Drittel des Werts. Bei einem 6 Zeichen langen Passwort waren es vorher 4 von 6.
+
+### Kleinere Korrekturen
+
+- SARIF: GitHub Code Scanning verlangt `region.startLine`. Funde ohne Zeilenangabe zeigen jetzt auf Zeile 1 und tragen `lineUnknown: true`, statt ganz ohne `region` zu kommen.
+- Pfade aus dem Repo dürfen eckige Klammern enthalten, damit dynamische Routen wie `app/api/[id]` (Next.js, SvelteKit, Nuxt) im Plan und in den Vorschlägen nicht wegfallen. Runde Klammern bleiben gesperrt: PowerShell führt ein ungequotetes `ordner/(befehl)` aus.
+
+### Tests
+
+- Tests für `args` und Listen als String, normalisierten Scope, absolute Pfade (Zusammenführen, Diff-Abgleich, Plan, SARIF, Vorschläge), anders geschriebene Kennungen, eckige und runde Klammern in Pfaden, die neuen Geheimnis-Formate, Konfigurationsdateien und zu große Bereiche im Prüfplan.
+
 ## 0.8.0
 
 ### Offene Funde statt "verworfen"

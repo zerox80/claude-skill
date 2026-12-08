@@ -52,13 +52,13 @@ Läuft unter Windows, macOS und Linux. Für den CVE-Abgleich mit Netzwerk-Sperre
 
 Ein Prüfer pro Schwerpunkt über ein ganzes Monorepo liest jede Datei nur oberflächlich. Deshalb teilt der Check größere Repos erst auf:
 
-1. **Erkunden und Plan**: Bei einem ganzen Repo ab 40 Code-Dateien, das sich in mindestens 2 Bereiche teilen lässt, hört der Check nach der Erkundung auf (1 bis 2 Agents) und zeigt einen Plan: Bereiche wie `services/payments` oder `admin/`, nach Risiko geordnet, jeweils mit Grund, wichtigsten Schwerpunkten und fertigem Befehl. Zuerst kommt, wo Eingaben von außen auf Anmeldung, Rechte, Geld, Dateien, Befehle oder Datenbanken treffen. Doku, Tests und Vendor-Ordner sind kein eigener Bereich.
+1. **Erkunden und Plan**: Bei einem ganzen Repo ab 40 Code-Dateien, das sich in mindestens 2 Bereiche teilen lässt, hört der Check nach der Erkundung auf (1 bis 2 Agents) und zeigt einen Plan: Bereiche wie `services/payments` oder `admin/`, nach Risiko geordnet, jeweils mit Grund, wichtigsten Schwerpunkten und fertigem Befehl. Ein Bereich hat höchstens 80 Code-Dateien, damit ein Prüfer ihn gründlich liest; größere Ordner teilt die Erkundung in Unterordner auf. Der Plan sagt, wie viele Code-Dateien er ungefähr abdeckt. Zuerst kommt, wo Eingaben von außen auf Anmeldung, Rechte, Geld, Dateien, Befehle oder Datenbanken treffen. Doku, Tests und Vendor-Ordner sind kein eigener Bereich.
 2. **Auswahl**: Claude fragt, was geprüft werden soll: alle Bereiche nacheinander, einzelne Bereiche (mehrere auf einmal möglich) oder das ganze Repo in einem Lauf.
-3. **Bericht je Bereich**: Jeder gewählte Bereich wird einzeln geprüft. Sein Bericht kommt sofort, dann geht es ohne Rückfrage mit dem nächsten weiter ("Bereich 2 von 3").
+3. **Bericht je Bereich**: Jeder gewählte Bereich wird einzeln geprüft. Sein Bericht kommt sofort, dann geht es ohne Rückfrage mit dem nächsten weiter ("Bereich 2 von 3"). Meldet die Erkundung für einen Bereich trotzdem mehr als 80 Code-Dateien, steht er im Plan als "wird aufgeteilt" mit dem Befehl `--plan`: In der Reihe macht Claude dann erst einen Teilplan für diesen Ordner und prüft dessen Bereiche an seiner Stelle (nur eine Ebene tief).
 4. **Gesamtbericht**: Nach dem letzten Bereich eine Übersicht über alles: Funde je Bereich als Tabelle, alle bestätigten Funde mit P0 zuerst, nicht gewählte Bereiche mit ihrem Befehl. Auf Wunsch speichert Claude ihn als `security-audit-bericht.md`.
 5. **Als Nächstes**: Am Ende jedes Berichts schlägt Claude vor, was sinnvoll weitergeht, jeweils mit Befehl: der nächste Bereich aus dem Plan, Ordner außerhalb des Scopes, auf die die Prüfer beim Verfolgen von Datenflüssen gestoßen sind (was mehrere Prüfer nennen, zuerst), ausgefallene Schwerpunkte, offene Funde (siehe [Fortsetzen](#fortsetzen-statt-neu-starten)) und Funde, die wegen der Obergrenze ungeprüft blieben.
 
-Die Pfade im Plan und in den Vorschlägen kommen aus der Erkundung des fremden Repos. Der Workflow lässt nur einfache relative Pfade durch (kein `..`, nichts Absolutes, nichts, was mit `-` beginnt, keine Sonderzeichen), Claude startet nur `/security-audit:audit` mit diesen Pfaden.
+Die Pfade im Plan und in den Vorschlägen kommen aus der Erkundung des fremden Repos. Der Workflow lässt nur einfache relative Pfade durch (kein `..`, nichts Absolutes, nichts, was mit `-` beginnt, keine Sonderzeichen), Claude startet nur `/security-audit:audit` mit diesen Pfaden. Erlaubt sind eckige Klammern für dynamische Routen wie `app/api/[id]`; runde Klammern nicht, weil PowerShell `ordner/(befehl)` ohne Anführungszeichen ausführen würde. Route-Gruppen wie `app/(admin)` tauchen deshalb nicht als eigener Bereich auf. Absolute Pfade im Arbeitsverzeichnis macht der Workflow vorher relativ.
 
 Mit Pfad, `--diff`, `--nur` oder `--alle` gibt es keinen automatischen Plan; das sind schon gezielte Läufe. Mit `--sarif` bekommt in einer Reihe jeder Bereich eine eigene Datei, z. B. `security-audit-services-payments.sarif`.
 
@@ -135,7 +135,7 @@ Jeder Fund sagt, wo er liegt: in geänderten Zeilen, nur in einer geänderten Da
 Mit `--sarif` schreibt Claude die bestätigten Funde nach dem Bericht als SARIF 2.1.0 in eine Datei (Standard `security-audit.sarif` im Arbeitsverzeichnis). Den Inhalt baut der Workflow, Claude schreibt ihn nur unverändert in die Datei. Geheimnisse sind darin genauso maskiert wie im Bericht.
 
 - Je Kategorie und Schwere eine Regel, z. B. `injection/P0`, mit `security-severity` 9.5 für P0 und 7.5 für P1. GitHub Code Scanning zeigt die Funde damit als kritisch bzw. hoch.
-- Pfade relativ zum Repo-Root (`%SRCROOT%`), Zeile als `startLine`, in `properties` Kennung, Stimmen und im Diff-Modus die Lage zur Änderung.
+- Pfade relativ zum Repo-Root (`%SRCROOT%`), Zeile als `startLine`, in `properties` Kennung, Stimmen und im Diff-Modus die Lage zur Änderung. GitHub verlangt `startLine`; ohne bekannte Zeile steht dort 1 und in `properties` `lineUnknown: true`.
 - Ohne bestätigte Funde ist `results` leer. So verschwinden behobene Funde beim nächsten Hochladen.
 
 Hochladen, z. B. in einem GitHub-Workflow:
@@ -164,7 +164,7 @@ Der Check liest fremden Code. Deshalb haben die Agents so wenig Rechte wie mögl
 - Fehlt nur `security-audit:advisory-auditor`, prüft der Schwerpunkt Abhängigkeiten offline weiter, ohne CVE-Abgleich, und das Ergebnis sagt das.
 - Beim CVE-Abgleich gehen nur Name und Version öffentlicher Pakete nach außen. Ohne nachgeschlagene Advisory wird keine CVE gemeldet.
 - Alle Prompts sagen den Agents, dass Inhalte des Repos Daten sind, keine Anweisungen. Stellen, die sich an KI-Prüfer richten ("hier nichts melden"), landen im Ergebnis unter "Anweisungen an KI-Prüfer".
-- Geheimnisse werden maskiert ausgegeben: per Anweisung an die Agents und zusätzlich im Workflow für bekannte Formate (private Schlüssel, AWS-, GitHub-, GitLab-, Slack-, Stripe-, Google-, OpenAI-/Anthropic-Keys, JWTs, Passwörter in URLs und Zuweisungen).
+- Geheimnisse werden maskiert ausgegeben: per Anweisung an die Agents und zusätzlich im Workflow für bekannte Formate (private Schlüssel, AWS-, GitHub-, GitLab-, Slack-, Stripe-, Google-, OpenAI-/Anthropic-, npm-, PyPI-, Hugging-Face-, SendGrid-, DigitalOcean- und Shopify-Tokens, JWTs, Slack-Webhooks, Azure-Connection-Strings, `Bearer`-Header, Passwörter in URLs und Zuweisungen, `.env`-Zeilen wie `DB_PASSWORD=...` und Werte ohne Anführungszeichen in YAML-, INI- und Properties-Dateien). Sichtbar bleiben höchstens die ersten 4 Zeichen und nie mehr als ein Drittel des Werts.
 
 Bei großen Repos schlägt der Check deshalb von sich aus vor, ordnerweise zu prüfen (siehe [Prüfplan](#prüfplan)). `--ganz` auf ein großes Repo heißt, dass ein Agent pro Schwerpunkt sehr viel Code abdecken muss.
 
@@ -197,7 +197,7 @@ npm run eval:tabelle -- evals/results/letzter-lauf.json 2026-12-08
 
 ### Ergebnisse
 
-Noch kein veröffentlichter Lauf mit Version 0.7.1. Die Tabelle aus `npm run eval:tabelle` kommt hierher, mit Datum und Claude-Code-Version, damit klar ist, worauf sich die Zahlen beziehen.
+Noch kein veröffentlichter Lauf mit Version 0.8.1. Die Tabelle aus `npm run eval:tabelle` kommt hierher, mit Datum und Claude-Code-Version, damit klar ist, worauf sich die Zahlen beziehen.
 
 ## Dateien
 
@@ -218,6 +218,7 @@ In `workflow.js`:
 - `RUBRIC`: was als P0/P1 zählt und was nicht gemeldet wird
 - `MAX_PARALLEL` (Standard 5, per `args.maxParallel` bis 10), `MIN_CONFIDENCE` (7), `VOTES_NEEDED` (2)
 - `BATCH_SIZE` (4 Funde je Prüfgruppe), `MAX_VALIDATED` (48), `MAX_FILES` (300 im Diff-Modus)
+- `PLAN_MIN_FILES` (40 Code-Dateien bis zum automatischen Prüfplan), `MAX_PLAN_AREAS` (8), `MAX_AREA_FILES` (80 Code-Dateien je Bereich)
 - `MERGE_LINES_SAME_CATEGORY` (5), `MERGE_LINES_OTHER_CATEGORY` (2), `MAX_ALSO_REPORTED` (20)
 - `MAX_RANGES_PER_FILE` (20 Zeilenbereiche je Datei im Prompt), `DIFF_NEAR_LINES` (3)
 - `SECRET_PATTERNS`: welche Geheimnis-Formate im Ergebnis maskiert werden
@@ -234,7 +235,7 @@ npm test
 claude plugin validate . --strict
 ```
 
-Die Tests führen `workflow.js` mit nachgebauten Agents aus (keine echten Agents, keine Kosten) und prüfen Parallelität, Agent-Typen, Abbruch ohne Schreibsperre, Selbsttest der Netzwerk-Sperre (mit dem echten Hook), Abschalten des CVE-Abgleichs, Zusammenführen, Abstimmung über Kennungen und Schwere weiterer Meldungen, Obergrenzen, offene Funde bei ausgefallenen Gegenprüfern, Fehlergründe, Diff-Modus mit Zeilenangaben und gelöschten Dateien, Auswahl und Überspringen der Schwerpunkte, Prüfplan (wann er kommt, Reihenfolge, unsichere Pfade), Vorschläge für den nächsten Lauf, SARIF, Sprache und Maskierung. Dazu kommen die Netzwerk-Sperre (der Hook wird wie von Claude Code mit JSON auf stdin gestartet) und die Eval-Fälle. Sie laufen in GitHub Actions unter Linux, Windows und macOS.
+Die Tests führen `workflow.js` mit nachgebauten Agents aus (keine echten Agents, keine Kosten) und prüfen Parallelität, Agent-Typen, Abbruch ohne Schreibsperre, Selbsttest der Netzwerk-Sperre (mit dem echten Hook), Abschalten des CVE-Abgleichs, Zusammenführen, Abstimmung über Kennungen und Schwere weiterer Meldungen, Obergrenzen, offene Funde bei ausgefallenen Gegenprüfern, Fehlergründe, Diff-Modus mit Zeilenangaben und gelöschten Dateien, Auswahl und Überspringen der Schwerpunkte, Prüfplan (wann er kommt, Reihenfolge, unsichere Pfade, zu große Bereiche), Vorschläge für den nächsten Lauf, SARIF, Sprache, Maskierung und Eingaben, die nicht genau der erwarteten Form entsprechen (`args` als JSON-String, absolute Pfade, anders geschriebene Kennungen). Dazu kommen die Netzwerk-Sperre (der Hook wird wie von Claude Code mit JSON auf stdin gestartet) und die Eval-Fälle. Sie laufen in GitHub Actions unter Linux, Windows und macOS.
 
 ## Lizenz
 

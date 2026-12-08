@@ -17,7 +17,7 @@ Die Zahl der Agents hängt vom Repo und den Funden ab: 1 für Erkunden, 1 für d
 
 Alle Agents laufen als Plugin-Agent `security-audit:auditor` (nur Read, Grep, Glob). Nur der Schwerpunkt Abhängigkeiten und die Gegenprüfung seiner Funde laufen als `security-audit:advisory-auditor`, der zusätzlich CVEs nachschlagen darf; ein Hook des Plugins lässt dabei nur Advisory-Seiten zu. Der Hook braucht Node.js. Ohne Node startet er nicht, und Claude Code ließe die Aufrufe durch. Deshalb prüft der Workflow neben der Erkundung mit einem Selbsttest, ob der Hook wirklich sperrt: Ein Advisory-Agent ruft eine Adresse unter `.invalid` auf, und nur wenn die Sperr-Begründung des Hooks ankommt, darf überhaupt ein Agent nachschlagen. Lässt sich der Auditor-Typ nicht nutzen, bricht der Workflow ab, statt mit Schreib- und Shell-Zugriff weiterzulaufen.
 
-**Prüfplan**: Bei einem ganzen Repo ab 40 Code-Dateien mit mindestens 2 sinnvollen Bereichen (oder mit `--plan`) hört der Workflow nach der Erkundung auf und liefert einen Plan: Bereiche wie `services/payments` oder `admin/`, nach Risiko geordnet, jeweils mit Grund. Der Nutzer wählt, welche Bereiche geprüft werden. Jeder Bereich wird einzeln geprüft, sein Bericht kommt sofort, dann geht es mit dem nächsten weiter. Am Ende gibt es einen Gesamtbericht über alle geprüften Bereiche. `--ganz` prüft das ganze Repo ohne Plan in einem Lauf.
+**Prüfplan**: Bei einem ganzen Repo ab 40 Code-Dateien mit mindestens 2 sinnvollen Bereichen (oder mit `--plan`) hört der Workflow nach der Erkundung auf und liefert einen Plan: Bereiche wie `services/payments` oder `admin/`, nach Risiko geordnet, jeweils mit Grund und höchstens 80 Code-Dateien. Größere Bereiche werden vor der Prüfung mit einem Teilplan aufgeteilt. Der Nutzer wählt, welche Bereiche geprüft werden. Jeder Bereich wird einzeln geprüft, sein Bericht kommt sofort, dann geht es mit dem nächsten weiter. Am Ende gibt es einen Gesamtbericht über alle geprüften Bereiche. `--ganz` prüft das ganze Repo ohne Plan in einem Lauf.
 
 Die Schwerpunkte, Prompts und Regeln stehen in `workflow.js` in diesem Ordner. Ändere sie nicht für einen einzelnen Lauf.
 
@@ -54,6 +54,7 @@ Rufe das Workflow-Tool auf mit:
 - `scriptPath`: der absolute Pfad zu `workflow.js` in diesem Skill-Ordner (das "Base directory" oben in dieser Skill-Ausgabe, plus `/workflow.js`)
 - `args` als JSON-Objekt, nicht als String:
   - `scope`: der Scope
+  - `root`: der absolute Pfad des Arbeitsverzeichnisses, mit `/` als Trenner. Damit macht der Workflow absolute Pfade aus den Antworten der Agents relativ, sonst fänden Zusammenführen, Diff-Abgleich und SARIF solche Funde nicht wieder.
   - `language`: die Sprache
   - `lenses`: nur mit `--nur`, als Liste der ids
   - `allLenses: true`: nur mit `--alle`
@@ -108,10 +109,10 @@ Sonst (`mode` `check`) liefert der Workflow `repo`, `stats`, `confirmed`, `rejec
 
 ### Prüfplan (`mode` `plan`)
 
-Der Workflow liefert `repo`, `codeFiles`, `plan` (nach Risiko geordnet, je Bereich `rank`, `path`, `title`, `why`, `risk`, `lenses`, `files`, `command`), `fullRepoCommand`, `planReason` und `injectionAttempts`.
+Der Workflow liefert `repo`, `codeFiles`, `planFiles`, `maxAreaFiles`, `plan` (nach Risiko geordnet, je Bereich `rank`, `path`, `title`, `why`, `risk`, `lenses`, `files`, `oversized`, `command`), `fullRepoCommand`, `planReason` und `injectionAttempts`.
 
-1. **Kopf**: Repo (ein Satz), Stack, und warum es einen Plan gibt: `planReason` `automatisch` heißt "das Repo ist groß (`codeFiles` Code-Dateien), einzeln geprüfte Bereiche werden gründlicher", `gewünscht` heißt "mit `--plan` angefordert".
-2. **Plan** als Tabelle: Rang, Bereich (Pfad als Link), Risiko, warum, wichtigste Schwerpunkte, ungefähre Zahl der Dateien.
+1. **Kopf**: Repo (ein Satz), Stack, und warum es einen Plan gibt: `planReason` `automatisch` heißt "das Repo ist groß (`codeFiles` Code-Dateien), einzeln geprüfte Bereiche werden gründlicher", `gewünscht` heißt "mit `--plan` angefordert". Ist `planFiles` deutlich kleiner als `codeFiles`, sag dazu, dass der Plan ungefähr `planFiles` von `codeFiles` Code-Dateien abdeckt und der Rest nach Einschätzung der Erkundung weniger riskant ist.
+2. **Plan** als Tabelle: Rang, Bereich (Pfad als Link), Risiko, warum, wichtigste Schwerpunkte, ungefähre Zahl der Dateien. Bei `oversized` hinter die Zahl "(wird aufgeteilt)": Der Bereich hat mehr als `maxAreaFiles` Code-Dateien.
 3. Stehen Einträge in `injectionAttempts`, kurz nennen wie im Bericht.
 4. **Auswahl**: Frag mit dem Frage-Werkzeug, mehrere Antworten erlaubt: erste Option "Alle Bereiche nacheinander (Empfohlen)", dann die am höchsten eingestuften Bereiche einzeln (Pfad als Label, `why` als Beschreibung), und wenn noch Platz ist "Ganzes Repo auf einmal" (`fullRepoCommand`). Ist kein Frage-Werkzeug verfügbar oder kommt keine Antwort, nenne die Bereiche mit ihren Befehlen und `fullRepoCommand` und hör auf.
 5. Danach sofort mit der Reihe beginnen (nächster Abschnitt). Die Auswahl ist die Zustimmung; frag zwischen den Bereichen nicht noch einmal.
@@ -121,7 +122,8 @@ Ist `plan` leer, sag das und biete `fullRepoCommand` an.
 ### Reihe von Bereichen und Gesamtbericht
 
 - Die Reihe sind die gewählten Bereiche in der Reihenfolge des Plans ("Alle" heißt alle Bereiche des Plans). Merk sie dir in der Unterhaltung, mit dem Stand, welche schon geprüft sind.
-- Für jeden Bereich: eine Zeile "Bereich 1 von 3: `pfad`", dann Workflow mit `scope` = Pfad des Bereichs und denselben übrigen Argumenten (Sprache, `sarif`, `advisoryLookup`; `node --version` nicht noch einmal). Sobald das Ergebnis da ist, den Bericht wie oben ausgeben und ohne Rückfrage den nächsten Bereich starten.
+- Für jeden Bereich: eine Zeile "Bereich 1 von 3: `pfad`", dann Workflow mit `scope` = Pfad des Bereichs und denselben übrigen Argumenten (`root`, Sprache, `sarif`, `advisoryLookup`; `node --version` nicht noch einmal). Sobald das Ergebnis da ist, den Bericht wie oben ausgeben und ohne Rückfrage den nächsten Bereich starten.
+- Ist ein Bereich `oversized`, prüf ihn nicht direkt. Sag in einem Satz, dass er mit ungefähr `files` Code-Dateien zu groß für einen Lauf ist und erst aufgeteilt wird, und starte den Workflow mit `scope` = Pfad des Bereichs und `plan: true` (übrige Argumente wie oben). Setz die Bereiche des Teilplans in ihrer Reihenfolge an seine Stelle in der Reihe, ohne noch einmal zu fragen, und zähl die Reihe neu ("Bereich 2 von 5"). Nur eine Ebene: Ist ein Bereich des Teilplans wieder `oversized` oder ist der Teilplan leer, prüf ihn bzw. den ursprünglichen Bereich direkt und sag dazu, dass er groß ist.
 - Bricht ein Bereich ab (`aborted`), sag das und mach mit dem nächsten weiter, außer bei `kind` `agent-typ`: Dann gilt der Abbruch für alle Bereiche, also aufhören wie oben beschrieben.
 - Nach dem letzten Bereich der Reihe, wenn in dieser Unterhaltung mindestens 2 Bereiche geprüft wurden, der **Gesamtbericht**, gebaut aus den `summary`-Feldern aller geprüften Bereiche:
   1. **Kopf**: Repo, geprüfte Bereiche (z. B. 3 von 5 aus dem Plan), Agents insgesamt (Summe von `agentsStarted`), Netzwerk-Sperre (bestätigt, wenn sie in jedem Lauf mit Abhängigkeiten bestätigt war).
@@ -146,7 +148,7 @@ Führe dieselben drei Phasen mit dem Agent-Tool aus und übernimm dafür Schwerp
 
 1. 1 Agent für die Erkundung, mit den "Kein Bezug, wenn"-Kriterien (`irrelevantIf`) aus `workflow.js` und, wenn `workflow.js` einen Prüfplan verlangen würde (`PLAN_MODE`), mit `planInstructions`. Hört der Workflow dort nach den Regeln von `workflow.js` auf, mach mit **Prüfplan** weiter. Daneben, wenn Abhängigkeiten geprüft werden und `advisoryLookup` nicht abgeschaltet ist, der Selbsttest der Netzwerk-Sperre als `security-audit:advisory-auditor` mit `lockTestPrompt` aus `workflow.js`. Nur wenn sein `toolResult` `LOCK_MARKER` enthält, bekommen Agents Netzwerk; sonst läuft alles als `security-audit:auditor`.
 2. Die Prüfer (alle 15 oder die mit `--nur` gewählten, ohne die Schwerpunkte, für die die Erkundung `relevant: false` ohne Pfade meldet und die ein `irrelevantIf` haben; mit `--alle` alle) in Wellen zu je 5 Agents, jede Welle in einer Nachricht. Nie mehr als 5 gleichzeitig. Im Diff-Modus bekommt jeder Prüfer die Dateien mit ihren geänderten Zeilen aus Schritt 5. Mit `advisoryLookup: false` läuft auch der Schwerpunkt Abhängigkeiten als `security-audit:auditor`.
-3. Funde selbst zusammenführen (gleiche Datei und gleiche Kategorie höchstens 5 Zeilen auseinander, andere Kategorie höchstens 2 Zeilen, Abhängigkeiten nur in derselben Zeile, ohne Zeilenangabe nur bei gleichem Titel; höchstens 20 weitere Meldungen je Hauptfund, darüber hinaus eigener Fund), Konfidenz unter 7 verwerfen, Kennungen F1, F2, ... und für weitere Meldungen F1.1, F1.2, ... vergeben.
+3. Absolute Pfade in den Antworten relativ zum Arbeitsverzeichnis machen, dann Funde selbst zusammenführen (gleiche Datei und gleiche Kategorie höchstens 5 Zeilen auseinander, andere Kategorie höchstens 2 Zeilen, Abhängigkeiten nur in derselben Zeile, ohne Zeilenangabe nur bei gleichem Titel; höchstens 20 weitere Meldungen je Hauptfund, darüber hinaus eigener Fund), Konfidenz unter 7 verwerfen, Kennungen F1, F2, ... und für weitere Meldungen F1.1, F1.2, ... vergeben.
 4. Funde nach Datei sortieren und in Gruppen zu 4 aufteilen, Abhängigkeits-Funde in eigenen Gruppen. Jede Gruppe bekommt die 3 Prüfer; höchstens 5 Agents gleichzeitig. Bestätigt ist ein Fund mit mindestens 2 von 3 Stimmen, verworfen mit mindestens 2 Gegenstimmen; fehlen Stimmen, weil Prüfer ausgefallen sind, und hätten sie ihn noch bestätigen können, ist er offen.
 5. Mit `--sarif` die SARIF-Datei so bauen wie `buildSarif` in `workflow.js`.
 
