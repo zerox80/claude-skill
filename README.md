@@ -2,6 +2,24 @@
 
 Plugin für Claude Code: prüft ein Repository auf schwere Sicherheitslücken (nur P0 und P1).
 
+## Installation
+
+Im Terminal in einer Claude-Code-Session:
+
+```
+/plugin marketplace add zerox80/claude-skill
+/plugin install security-audit@claude-skill
+```
+
+Oder aus der Shell:
+
+```
+claude plugin marketplace add zerox80/claude-skill
+claude plugin install security-audit@claude-skill
+```
+
+In der Desktop-App: auf das + neben dem Eingabefeld klicken, dann Plugins, Add marketplace mit `zerox80/claude-skill`, danach Add plugin.
+
 ## Aufruf
 
 ```
