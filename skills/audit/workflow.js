@@ -1,11 +1,11 @@
 export const meta = {
   name: 'security-audit',
-  description: 'Repo erkunden, 15 Security-Agents (max. 5 gleichzeitig) suchen P0/P1-Lücken, 3 Agents prüfen gegen',
+  description: 'Repo erkunden, 15 Security-Agents (max. 5 gleichzeitig) suchen P0/P1-Lücken, je 4 Funde prüfen 3 Agents gegen',
   whenToUse: 'Sicherheitscheck eines Repos auf kritische (P0) und hohe (P1) Schwachstellen',
   phases: [
     { title: 'Erkunden', detail: '1 Agent kartiert Repo und Angriffsfläche' },
     { title: 'Prüfen', detail: '15 Agents mit je einem Schwerpunkt, höchstens 5 gleichzeitig' },
-    { title: 'Validieren', detail: '3 Agents prüfen jeden Fund unabhängig, Mehrheit entscheidet' },
+    { title: 'Validieren', detail: 'Funde in Gruppen zu 4, jede Gruppe prüfen 3 Agents aus eigener Sicht, Mehrheit entscheidet' },
   ],
 }
 
@@ -18,6 +18,13 @@ const SCOPE = typeof input.scope === 'string' && input.scope.trim() ? input.scop
 const MAX_PARALLEL = Number.isInteger(input.maxParallel) ? Math.max(1, Math.min(10, input.maxParallel)) : 5
 const MIN_CONFIDENCE = 7
 const VOTES_NEEDED = 2
+// Gegenprüfung: Funde werden in Gruppen zu BATCH_SIZE aufgeteilt, jede Gruppe prüfen alle 3 Prüfer.
+const BATCH_SIZE = 4
+// Obergrenze für gegengeprüfte Funde (3 * 48 / 4 = 36 Prüfer-Agents). Der Rest wird als "ungeprüft" zurückgegeben.
+const MAX_VALIDATED = 48
+// Zusammenführen: gleiche Kategorie bis 5 Zeilen Abstand, verschiedene Kategorien bis 2 Zeilen.
+const MERGE_LINES_SAME_CATEGORY = 5
+const MERGE_LINES_OTHER_CATEGORY = 2
 
 // ---------------------------------------------------------------------------
 // Die 15 Schwerpunkte (je ein Agent)
@@ -87,7 +94,8 @@ const LENSES = [
   {
     id: 'supply-chain',
     name: 'Abhängigkeiten & Lieferkette',
-    focus: 'Abhängigkeiten mit bekannten kritischen CVEs, deren betroffene Funktion im Projekt genutzt wird, install-/postinstall-Skripte, ungepinnte oder fremde GitHub Actions, Dependency Confusion bei internen Paketnamen, Nachladen von Code von fremden URLs zur Laufzeit.',
+    focus: 'Zuerst, was offline im Repo prüfbar ist: install-/postinstall-Skripte, ungepinnte oder fremde GitHub Actions, Dependency Confusion bei internen Paketnamen, Nachladen von Code von fremden URLs zur Laufzeit. Dann Abhängigkeiten mit kritischen CVEs: Version aus dem Lockfile nehmen, die Advisory nachschlagen und nur melden, wenn die betroffene Funktion im Projekt erreichbar ist.',
+    advisoryLookup: true,
   },
   {
     id: 'infra',
@@ -144,11 +152,24 @@ const RUBRIC = [
   '- Speichersicherheit in speichersicheren Sprachen',
 ].join('\n')
 
-const READ_ONLY = [
-  'Arbeite nur lesend: nichts ändern, nichts anlegen, nichts installieren, keine Builds, Tests oder Server starten, keine Netzwerkzugriffe.',
-  'Erlaubt sind Read, Grep, Glob und lesende Shell-Befehle wie git ls-files, git log, git grep.',
-  'Gib Geheimnisse nie im Klartext wieder: höchstens die ersten 4 Zeichen, den Rest als ***.',
-].join('\n')
+// allowAdvisoryLookup: nur für Abhängigkeiten. Ohne Nachschlagen sind CVE-Funde reines Modellwissen und oft veraltet.
+function readOnlyRules(allowAdvisoryLookup) {
+  const rules = [
+    'Arbeite nur lesend: nichts ändern, nichts anlegen, nichts installieren, keine Builds, Tests oder Server starten.',
+    'Nutze Read, Grep und Glob. Falls eine Shell verfügbar ist, nur lesende Befehle wie git ls-files, git log, git grep.',
+    'Gib Geheimnisse nie im Klartext wieder: höchstens die ersten 4 Zeichen, den Rest als ***.',
+  ]
+  if (allowAdvisoryLookup) {
+    rules.push(
+      'Netzwerk: Erlaubt ist nur das Nachschlagen von Sicherheitshinweisen zu Abhängigkeiten mit WebSearch und WebFetch, z. B. auf osv.dev, github.com/advisories oder nvd.nist.gov.',
+      'Schick dabei nur Name und Version öffentlicher Pakete nach außen. Nie Code, Pfade, Repo-Namen, interne Paketnamen oder andere Projektdaten.',
+      'Eine CVE meldest bzw. bestätigst du nur, wenn du die Advisory nachgeschlagen hast. Nenne die Kennung (CVE oder GHSA) und den betroffenen Versionsbereich. Ist kein Nachschlagen möglich, keine CVE-Funde.'
+    )
+  } else {
+    rules.push('Keine Netzwerkzugriffe.')
+  }
+  return rules.join('\n')
+}
 
 // ---------------------------------------------------------------------------
 // Schemas
@@ -250,6 +271,35 @@ async function runPool(items, limit, fn) {
   return results
 }
 
+// "Nur lesend" wird über den Plugin-Agent security-audit:auditor erzwungen (agents/auditor.md:
+// Edit, Write, NotebookEdit und Bash gesperrt). Der erste Aufruf (die Erkundung) testet, ob sich der
+// Agent-Typ nutzen lässt. Wenn nicht, läuft der ganze Check mit dem Standard-Agent weiter, und
+// "nur lesend" gilt dann nur per Anweisung im Prompt.
+const AUDITOR_AGENT = 'security-audit:auditor'
+let auditorAgentWorks = null // null: noch nicht getestet
+
+async function runAgent(prompt, opts) {
+  if (auditorAgentWorks !== false) {
+    let reason = 'kein Ergebnis'
+    try {
+      const result = await agent(prompt, { ...opts, agentType: AUDITOR_AGENT })
+      if (result) {
+        auditorAgentWorks = true
+        return result
+      }
+      if (auditorAgentWorks === true) return result
+    } catch (err) {
+      if (auditorAgentWorks === true) throw err
+      reason = String((err && err.message) || err)
+    }
+    if (auditorAgentWorks !== false) {
+      auditorAgentWorks = false
+      log(`Agent-Typ ${AUDITOR_AGENT} nicht nutzbar (${reason}). Weiter mit dem Standard-Agent; "nur lesend" gilt dann nur per Anweisung.`)
+    }
+  }
+  return agent(prompt, opts)
+}
+
 function normPath(p) {
   return String(p || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()
 }
@@ -271,7 +321,7 @@ phase('Erkunden')
 const scoutPrompt = `Du bereitest einen Sicherheitscheck vor und kartierst dafür das Repository im aktuellen Arbeitsverzeichnis.
 Scope: ${SCOPE} (relativ zum Arbeitsverzeichnis).
 
-${READ_ONLY}
+${readOnlyRules(false)}
 
 Finde heraus:
 1. Was das Projekt ist, welcher Stack verwendet wird und wie es betrieben wird (Dockerfile, CI, Deploy-Konfiguration).
@@ -286,7 +336,7 @@ Halte dich kurz und konkret: Pfade statt Prosa. Antworte auf Deutsch.`
 
 let scout = null
 try {
-  scout = await agent(scoutPrompt, { label: 'erkunden', phase: 'Erkunden', schema: SCOUT_SCHEMA })
+  scout = await runAgent(scoutPrompt, { label: 'erkunden', phase: 'Erkunden', schema: SCOUT_SCHEMA, effort: 'low' })
 } catch (err) {
   scout = null
 }
@@ -330,7 +380,7 @@ ${repoContext}
 Hinweise für deinen Schwerpunkt:
 ${hintText}
 
-${READ_ONLY}
+${readOnlyRules(Boolean(lens.advisoryLookup))}
 
 Vorgehen:
 1. Finde die Stellen, die zu deinem Schwerpunkt passen: erst mit Grep nach typischen Mustern suchen, dann die Treffer lesen.
@@ -352,7 +402,7 @@ Antworte auf Deutsch.`
 }
 
 const reviews = await runPool(LENSES, MAX_PARALLEL, lens =>
-  agent(reviewerPrompt(lens), { label: `prüfen:${lens.id}`, phase: 'Prüfen', schema: FINDINGS_SCHEMA })
+  runAgent(reviewerPrompt(lens), { label: `prüfen:${lens.id}`, phase: 'Prüfen', schema: FINDINGS_SCHEMA })
 )
 
 const failedLenses = LENSES.filter((_, i) => !reviews[i])
@@ -381,52 +431,92 @@ reviews.forEach((r, i) => {
 })
 if (lowConfidence) log(`${lowConfidence} Funde mit Konfidenz unter ${MIN_CONFIDENCE} verworfen.`)
 
-// Doppelte zusammenführen: gleiche Datei, gleiche Kategorie, höchstens 5 Zeilen auseinander
+// Doppelte zusammenführen. Gleiche Datei und
+// - gleiche Kategorie: höchstens MERGE_LINES_SAME_CATEGORY Zeilen auseinander, oder
+// - andere Kategorie: höchstens MERGE_LINES_OTHER_CATEGORY Zeilen auseinander (dieselbe Stelle aus zwei Schwerpunkten gesehen).
+// Der stärkste Fund bleibt Hauptfund; die übrigen Meldungen anderer Kategorien landen in alsoReported.
 raw.sort((a, b) => severityRank(a.severity) - severityRank(b.severity) || (b.confidence || 0) - (a.confidence || 0))
 const merged = []
 for (const f of raw) {
-  const dup = merged.find(m =>
-    normPath(m.file) === normPath(f.file) &&
-    m.category === f.category &&
-    Math.abs((m.line || 0) - (f.line || 0)) <= 5
-  )
+  const dup = merged.find(m => {
+    if (normPath(m.file) !== normPath(f.file)) return false
+    const distance = Math.abs((m.line || 0) - (f.line || 0))
+    if (m.categories.includes(f.category)) return distance <= MERGE_LINES_SAME_CATEGORY
+    // Ohne Zeilenangabe (0) keine kategorieübergreifende Zusammenführung
+    if (!m.line || !f.line) return false
+    return distance <= MERGE_LINES_OTHER_CATEGORY
+  })
   if (dup) {
     for (const lensId of f.reportedBy) if (!dup.reportedBy.includes(lensId)) dup.reportedBy.push(lensId)
+    if (!dup.categories.includes(f.category)) {
+      dup.categories.push(f.category)
+      dup.alsoReported.push({ category: f.category, severity: f.severity, title: f.title, line: f.line, exploit: f.exploit })
+    }
     continue
   }
-  merged.push({ ...f })
+  merged.push({ ...f, categories: [f.category], alsoReported: [] })
 }
 merged.forEach((f, i) => { f.id = `F${i + 1}` })
 log(`${raw.length} Funde gemeldet, ${merged.length} nach dem Zusammenführen.`)
 
 // ---------------------------------------------------------------------------
-// Phase 3: 3 Prüfer bestätigen oder verwerfen
+// Phase 3: Gegenprüfung in Gruppen, je Gruppe 3 Prüfer
 // ---------------------------------------------------------------------------
 
 phase('Validieren')
 
 let confirmed = []
 let rejected = []
-let validatorsAnswered = 0
+let unvalidated = []
+let validationAgents = 0
+let validationAgentsFailed = 0
 
 if (merged.length === 0) {
   log('Keine Funde, die Gegenprüfung entfällt.')
 } else {
-  if (merged.length > 40) log(`${merged.length} Funde: Jeder der 3 Prüfer bekommt alle, das kann dauern.`)
-
-  const forValidators = merged.map(f => ({
+  // merged ist nach Schwere und Konfidenz sortiert: die stärksten Funde werden geprüft
+  const toValidate = merged.slice(0, MAX_VALIDATED)
+  unvalidated = merged.slice(MAX_VALIDATED).map(f => ({
     id: f.id,
     title: f.title,
     severity: f.severity,
     category: f.category,
     file: f.file,
     line: f.line,
-    description: f.description,
-    exploit: f.exploit,
-    evidence: f.evidence,
+    confidence: f.confidence,
   }))
+  if (unvalidated.length) {
+    log(`${unvalidated.length} Funde über der Obergrenze von ${MAX_VALIDATED} werden nicht gegengeprüft und als ungeprüft gemeldet.`)
+  }
 
-  const validatorPrompt = v => `Du prüfst Funde aus einem Sicherheitscheck gegen. Andere Agents haben sie gemeldet; viele solcher Funde sind Fehlalarme. Prüfe jeden Fund selbst am echten Code und übernimm die Begründung der Melder nicht ungeprüft.
+  // Gruppen nach Ort bilden, damit ein Prüfer zusammenhängenden Code am Stück liest
+  const byLocation = toValidate.slice().sort((a, b) =>
+    normPath(a.file).localeCompare(normPath(b.file)) || (a.line || 0) - (b.line || 0)
+  )
+  const batches = []
+  for (let i = 0; i < byLocation.length; i += BATCH_SIZE) batches.push(byLocation.slice(i, i + BATCH_SIZE))
+
+  const jobs = []
+  batches.forEach((batch, b) => VALIDATORS.forEach(v => jobs.push({ batch, b, v })))
+  validationAgents = jobs.length
+  log(`${toValidate.length} Funde in ${batches.length} Gruppen: ${jobs.length} Prüfer-Agents, höchstens ${MAX_PARALLEL} gleichzeitig.`)
+
+  const validatorPrompt = (v, batch) => {
+    const needsLookup = batch.some(f => f.categories.includes('supply-chain'))
+    const items = batch.map(f => ({
+      id: f.id,
+      title: f.title,
+      severity: f.severity,
+      category: f.category,
+      file: f.file,
+      line: f.line,
+      description: f.description,
+      exploit: f.exploit,
+      evidence: f.evidence,
+      alsoReported: f.alsoReported.length ? f.alsoReported : undefined,
+    }))
+
+    return `Du prüfst Funde aus einem Sicherheitscheck gegen. Andere Agents haben sie gemeldet; viele solcher Funde sind Fehlalarme. Prüfe jeden Fund selbst am echten Code und übernimm die Begründung der Melder nicht ungeprüft.
 
 Deine Sicht: ${v.name}
 ${v.focus}
@@ -436,7 +526,7 @@ Scope: ${SCOPE} (relativ zum Arbeitsverzeichnis).
 Was über das Repo bekannt ist:
 ${repoContext}
 
-${READ_ONLY}
+${readOnlyRules(needsLookup)}
 
 ${RUBRIC}
 
@@ -444,29 +534,44 @@ Für jeden Fund: Öffne die Datei an der angegebenen Stelle und verfolge Aufrufe
 - isReal: true nur, wenn der Angriffsweg im Code tatsächlich besteht. Im Zweifel false.
 - severity: P0, P1 oder P2 (P2 = besteht, ist aber nicht schwer genug für P0 oder P1).
 - reason: 1 bis 3 Sätze mit dem entscheidenden Beleg (Datei:Zeile).
+- alsoReported: Andere Schwerpunkte haben an derselben Stelle etwas gemeldet. Bewerte den Hauptfund; beschreibt eine dieser Meldungen ein eigenständiges Problem, das besteht, sag das in reason.
+- Abhängigkeiten mit CVE: nur isReal true, wenn du die Advisory selbst nachgeschlagen hast, die installierte Version im betroffenen Bereich liegt und die betroffene Funktion im Projekt erreichbar ist.
 Gib für jede id genau ein Urteil ab. Antworte auf Deutsch.
 
 Funde:
-${JSON.stringify(forValidators, null, 2)}`
-
-  const results = await runPool(VALIDATORS, MAX_PARALLEL, v =>
-    agent(validatorPrompt(v), { label: `validieren:${v.id}`, phase: 'Validieren', schema: VERDICT_SCHEMA })
-  )
-
-  validatorsAnswered = results.filter(Boolean).length
-  if (validatorsAnswered < VALIDATORS.length) {
-    log(`Nur ${validatorsAnswered} von ${VALIDATORS.length} Prüfern haben geantwortet. Bestätigt wird trotzdem nur mit ${VOTES_NEEDED} Stimmen.`)
+${JSON.stringify(items, null, 2)}`
   }
 
-  for (const f of merged) {
-    const notes = []
-    VALIDATORS.forEach((v, i) => {
-      const r = results[i]
-      const verdict = r && (r.verdicts || []).find(x => x && x.id === f.id)
-      if (verdict) notes.push({ validator: v.name, isReal: verdict.isReal, severity: verdict.severity, reason: verdict.reason })
+  const results = await runPool(jobs, MAX_PARALLEL, job =>
+    runAgent(validatorPrompt(job.v, job.batch), {
+      label: `validieren:${job.v.id}:${job.b + 1}`,
+      phase: 'Validieren',
+      schema: VERDICT_SCHEMA,
     })
+  )
+
+  // Urteile pro Fund einsammeln
+  const notesById = {}
+  jobs.forEach((job, j) => {
+    const r = results[j]
+    if (!r) validationAgentsFailed++
+    for (const f of job.batch) {
+      if (!notesById[f.id]) notesById[f.id] = []
+      const verdict = r ? (r.verdicts || []).find(x => x && x.id === f.id) : null
+      if (verdict) {
+        notesById[f.id].push({ validator: job.v.name, isReal: verdict.isReal, severity: verdict.severity, reason: verdict.reason })
+      }
+    }
+  })
+  if (validationAgentsFailed) {
+    log(`${validationAgentsFailed} von ${jobs.length} Prüfer-Agents sind ausgefallen. Bestätigt wird trotzdem nur mit ${VOTES_NEEDED} Stimmen.`)
+  }
+
+  for (const f of toValidate) {
+    const notes = notesById[f.id] || []
     const yes = notes.filter(n => n.isReal && (n.severity === 'P0' || n.severity === 'P1'))
     const p0Votes = yes.filter(n => n.severity === 'P0').length
+    const missingVotes = VALIDATORS.length - notes.length
 
     if (yes.length >= VOTES_NEEDED) {
       confirmed.push({
@@ -475,6 +580,7 @@ ${JSON.stringify(forValidators, null, 2)}`
         reportedSeverity: f.severity,
         title: f.title,
         category: f.category,
+        categories: f.categories,
         file: f.file,
         line: f.line,
         description: f.description,
@@ -482,7 +588,9 @@ ${JSON.stringify(forValidators, null, 2)}`
         evidence: f.evidence,
         fix: f.fix,
         reportedBy: f.reportedBy,
+        alsoReported: f.alsoReported,
         votes: `${yes.length}/${VALIDATORS.length}`,
+        missingVotes,
         validatorNotes: notes,
       })
     } else {
@@ -493,6 +601,7 @@ ${JSON.stringify(forValidators, null, 2)}`
         file: f.file,
         line: f.line,
         votes: `${yes.length}/${VALIDATORS.length}`,
+        missingVotes,
         reasons: notes.filter(n => !(n.isReal && (n.severity === 'P0' || n.severity === 'P1'))).map(n => `${n.validator}: ${n.reason}`),
       })
     }
@@ -512,13 +621,16 @@ return {
     rawFindings: raw.length,
     droppedLowConfidence: lowConfidence,
     afterMerge: merged.length,
-    validators: VALIDATORS.length,
-    validatorsAnswered,
+    validationAgents,
+    validationAgentsFailed,
+    unvalidated: unvalidated.length,
     confirmed: confirmed.length,
     rejected: rejected.length,
+    readOnlyEnforced: auditorAgentWorks,
   },
   confirmed,
   rejected,
+  unvalidated,
   gaps: failedLenses.map(l => l.name),
   coverage,
 }
