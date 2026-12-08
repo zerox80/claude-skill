@@ -1,0 +1,17 @@
+{
+  "description": "Netzwerk-Sperre für die Agents des security-audit-Workflows: nur Advisory-Seiten, sonst nichts",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "WebFetch|WebSearch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/netzsperre.mjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

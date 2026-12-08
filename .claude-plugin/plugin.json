@@ -1,11 +1,12 @@
 {
   "name": "security-audit",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": {
     "name": "zerox80"
   },
   "description": "Sicherheitscheck eines Repos, Ordners oder Branch-Diffs auf P0/P1-Lücken: Repo erkunden, 15 Security-Agents (höchstens 5 gleichzeitig), je 4 Funde von 3 Agents gegengeprüft.",
   "homepage": "https://github.com/zerox80/claude-skill",
   "repository": "https://github.com/zerox80/claude-skill",
+  "license": "MIT",
   "keywords": ["security", "audit", "sast", "p0", "p1", "workflow"]
 }

@@ -1,0 +1,2 @@
+# Bash-Skripte (Eval-Scaffolds) immer mit LF auschecken, auch unter Windows mit core.autocrlf
+*.sh text eol=lf

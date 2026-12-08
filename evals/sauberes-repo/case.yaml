@@ -1,0 +1,5 @@
+schema_version: "1.1"
+name: sauberes-repo
+tags: [sauber]
+context:
+  scaffold_script: fixture.sh

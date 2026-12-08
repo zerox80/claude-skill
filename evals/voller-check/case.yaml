@@ -1,0 +1,5 @@
+schema_version: "1.1"
+name: voller-check
+tags: [voll]
+context:
+  scaffold_script: fixture.sh

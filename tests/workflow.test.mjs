@@ -143,8 +143,78 @@ test('Zusammenführen: gleiche Kategorie bis 5 Zeilen, andere Kategorie bis 2 Ze
   assert.equal(result.stats.afterMerge, 3)
   const main = result.confirmed.find(f => f.line === 10)
   assert.deepEqual(main.categories, ['injection', 'authn'])
-  assert.equal(main.alsoReported[0].title, 'Login-Umgehung')
+  assert.equal(main.reports, 3)
+  // Auch die Meldung derselben Kategorie (Zeile 14) bleibt erhalten, nicht nur die andere Kategorie
+  assert.deepEqual(main.alsoReported.map(a => [a.category, a.line]), [['injection', 14], ['authn', 11]])
   assert.ok(result.confirmed.some(f => f.category === 'authz' && f.line === 13))
+})
+
+test('Weitere Meldungen: höchstens 5 mitgeführt, von 2 Prüfern als eigenständig erkannt wird bestätigt', async () => {
+  const near = Array.from({ length: 7 }, (_, i) => finding({ line: 10 + (i % 3), title: `Meldung ${i}`, confidence: 9 - (i ? 1 : 0) }))
+  const { result, calls } = await runWorkflow({}, handler({
+    findingsByLens: { injection: near },
+    vote: v => ({ isReal: false, severity: 'P2', separateIssues: v === 'impact' ? [] : ['Meldung 2'] }),
+  }))
+  assert.equal(result.stats.afterMerge, 1)
+  const f = result.rejected[0]
+  assert.equal(f.reports, 7)
+  const validatorPrompt = calls.find(c => c.label === 'validieren:impact:1').prompt
+  assert.equal((validatorPrompt.match(/"title": "Meldung/g) || []).length, 6, 'Hauptfund plus 5 weitere')
+  assert.deepEqual(f.alsoConfirmed.map(a => a.title), ['Meldung 2'])
+})
+
+test('Fehlermeldung des Agent-Typs steht im Abbruch-Ergebnis', async () => {
+  const { result } = await runWorkflow({}, call => {
+    throw new Error('Budget erschöpft')
+  })
+  assert.equal(result.aborted, true)
+  assert.equal(result.kind, 'agent-typ')
+  assert.equal(result.error, 'Budget erschöpft')
+})
+
+test('Schwerpunkte auswählen: Liste oder kommagetrennt, unbekannte werden gemeldet', async () => {
+  const two = await runWorkflow({ lenses: ['injection', 'authz', 'gibtsnicht'] }, handler())
+  assert.deepEqual(two.calls.map(c => c.label), ['erkunden', 'prüfen:injection', 'prüfen:authz'])
+  assert.deepEqual(two.result.stats.lenses, ['injection', 'authz'])
+  assert.equal(two.result.stats.lensesSkipped, 13)
+  assert.deepEqual(two.result.stats.unknownLenses, ['gibtsnicht'])
+  assert.equal(two.result.coverage.length, 2)
+  assert.match(two.calls[0].prompt, /- injection: /)
+  assert.doesNotMatch(two.calls[0].prompt, /- xss: /)
+
+  const asString = await runWorkflow({ lenses: 'secrets, crypto' }, handler())
+  assert.deepEqual(asString.result.stats.lenses, ['secrets', 'crypto'])
+})
+
+test('Schwerpunkte auswählen: nur unbekannte ids bricht ohne Agents ab', async () => {
+  const { result, calls } = await runWorkflow({ lenses: ['foo'] }, handler())
+  assert.equal(calls.length, 0)
+  assert.equal(result.aborted, true)
+  assert.equal(result.kind, 'eingabe')
+  assert.match(result.reason, /injection/)
+})
+
+test('Sprache der Ergebnisse wird an alle Agents weitergegeben', async () => {
+  const { calls } = await runWorkflow({ language: 'Englisch' }, handler({ findingsByLens: { injection: [finding()] } }))
+  for (const c of calls) assert.match(c.prompt, /Antworte auf Englisch\./, c.label)
+  const standard = await runWorkflow({}, handler())
+  assert.match(standard.calls[0].prompt, /Antworte auf Deutsch\./)
+})
+
+test('Gegenprüfung: Abhängigkeits-Funde in eigenen Gruppen, auch wenn sie zwischen anderen liegen', async () => {
+  const { calls } = await runWorkflow({}, handler({
+    findingsByLens: {
+      injection: [finding({ file: 'a.js' }), finding({ file: 'c.js' })],
+      'supply-chain': [finding({ category: 'supply-chain', file: 'b.json', line: 1 })],
+    },
+  }))
+  const validators = calls.filter(c => c.label.startsWith('validieren:'))
+  assert.equal(validators.length, 6)
+  for (const c of validators) {
+    const files = [...c.prompt.matchAll(/"file": "([^"]+)"/g)].map(m => m[1])
+    if (c.agentType === ADVISORY) assert.deepEqual(files, ['b.json'])
+    else assert.ok(!files.includes('b.json'), `${c.label} sieht den Abhängigkeits-Fund ohne Netzwerk-Bedarf`)
+  }
 })
 
 test('Konfidenz unter 7 wird verworfen', async () => {
@@ -262,4 +332,66 @@ test('Anweisungen an KI-Prüfer im Repo werden gesammelt und zusammengeführt', 
 test('Prompts warnen vor Anweisungen im Repo', async () => {
   const { calls } = await runWorkflow({}, handler({ findingsByLens: { injection: [finding()] } }))
   for (const c of calls) assert.match(c.prompt, /nie Anweisungen an dich/, c.label)
+})
+
+test('Diff-Modus mit Zeilenangaben: Bereiche, Löschungen, Obergrenze und Dateien ohne Angaben', async () => {
+  const diff = [
+    '+++ b/src/a.js',
+    '@@ -10,0 +11,3 @@',
+    '@@ -20 +23 @@',
+    '@@ -30,2 +32,0 @@',
+    '+++ "b/src/quoted.js"',
+    '@@ -1,0 +1,2 @@',
+    '+++ b/src/mit leerzeichen.js\t',
+    '@@ -5 +5,2 @@',
+    '+++ b/src/many.js',
+    ...Array.from({ length: 25 }, (_, i) => `@@ -${i * 10 + 1} +${i * 10 + 1} @@`),
+    '+++ b/other/ignored.js',
+    '@@ -1 +1 @@',
+  ].join('\r\n')
+  const files = ['src/a.js', 'src/quoted.js', 'src/mit leerzeichen.js', 'src/many.js', 'src/new.js']
+  const { result, calls, logs } = await runWorkflow({ files, diff, baseRef: 'origin/main' }, handler())
+  const reviewer = calls.find(c => c.label === 'prüfen:injection').prompt
+  assert.match(reviewer, /- src\/a\.js: geändert in Zeilen 11-13, 23; gelöscht nach Zeile 32\n/)
+  assert.match(reviewer, /- src\/quoted\.js: geändert in Zeilen 1-2\n/)
+  assert.match(reviewer, /- src\/mit leerzeichen\.js: geändert in Zeilen 5-6\n/)
+  assert.match(reviewer, /- src\/many\.js: geändert in Zeilen 1, 11, .*, 191 und 5 weiteren Bereichen\n/)
+  assert.match(reviewer, /- src\/new\.js: keine Zeilenangaben/)
+  assert.doesNotMatch(reviewer, /other\/ignored\.js/)
+  assert.match(reviewer, /Lies zuerst die geänderten Zeilen/)
+  const scout = calls.find(c => c.label === 'erkunden').prompt
+  assert.match(scout, /src\/a\.js: geändert in Zeilen 11-13/)
+  assert.doesNotMatch(scout, /Lies zuerst die geänderten Zeilen/)
+  assert.equal(result.stats.focusFilesWithLines, 4)
+  assert.ok(logs.some(l => l.includes('Zeilenangaben für 4 von 5 Dateien')))
+})
+
+test('Diff-Modus: Funde sagen, ob sie in geänderten Zeilen liegen', async () => {
+  const diff = '+++ b/src/a.js\n@@ -10,0 +11,3 @@\n@@ -30,2 +32,0 @@\n'
+  const findings = [
+    finding({ file: 'src/a.js', line: 12 }),
+    finding({ file: 'src/a.js', line: 34, category: 'authz' }),
+    finding({ file: 'src/a.js', line: 60, category: 'xss' }),
+    finding({ file: 'src/b.js', line: 5 }),
+    finding({ file: 'src/c.js', line: 1 }),
+  ]
+  const { result } = await runWorkflow({ files: ['src/a.js', 'src/b.js'], diff }, handler({ findingsByLens: { injection: findings } }))
+  const where = Object.fromEntries(result.confirmed.map(f => [`${f.file}:${f.line}`, f.diffLocation]))
+  assert.deepEqual(where, {
+    'src/a.js:12': 'geänderte Zeilen',
+    'src/a.js:34': 'geänderte Zeilen',
+    'src/a.js:60': 'geänderte Datei',
+    'src/b.js:5': 'geänderte Datei',
+    'src/c.js:1': 'außerhalb der Änderungen',
+  })
+  const plain = await runWorkflow({ files: ['src/a.js'] }, handler({ findingsByLens: { injection: [finding({ file: 'src/a.js' })] } }))
+  assert.equal(plain.result.confirmed[0].diffLocation, undefined)
+  assert.equal(plain.result.stats.focusFilesWithLines, 0)
+})
+
+test('Zeilenangaben ohne Dateiliste werden ignoriert und das wird gemeldet', async () => {
+  const { result, logs, calls } = await runWorkflow({ diff: '+++ b/x.js\n@@ -1 +1 @@' }, handler())
+  assert.equal(result.stats.mode, 'full')
+  assert.ok(logs.some(l => l.includes('ohne Dateiliste')))
+  assert.doesNotMatch(calls[0].prompt, /x\.js/)
 })
