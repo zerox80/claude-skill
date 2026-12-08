@@ -53,9 +53,9 @@ Works on Windows, macOS and Linux. The CVE lookup with its network lock (see [Se
 
 One reviewer per lens across a whole monorepo can only skim each file. So the audit splits larger repos first:
 
-1. **Scout and plan**: For a whole repo with 40 or more code files that splits into at least 2 areas, the audit stops after the scout (1 to 2 agents) and shows a plan: areas such as `services/payments` or `admin/`, ranked by risk, each with a reason, the lenses that matter most and a ready-made command. An area has at most 80 code files so that a reviewer can read it thoroughly; the scout splits larger folders into subfolders. At most 12 areas go into the plan, so up to about 960 code files in total; if that is not enough, the scout picks the riskiest, and the plan says roughly how many code files it covers. First come the places where outside input meets login, permissions, money, files, commands or databases. Docs, tests and vendor folders are never an area of their own.
+1. **Scout and plan**: For a whole repo with 40 or more code files that splits into at least 2 areas, the audit stops after the scout (1 to 2 agents) and shows a plan: areas such as `services/payments` or `admin/`, ranked by risk, each with a reason, the lenses that matter most and a ready-made command. How many areas there are and how large they are is up to the scout; there is no limit, and the plan is meant to cover all the code. If it covers clearly less, the report says so. First come the places where outside input meets login, permissions, money, files, commands or databases. Docs, tests and vendor folders are never an area of their own.
 2. **Choice**: Claude asks what to check: all areas one after another, single areas (several at once) or the whole repo in one run.
-3. **Report per area**: Each chosen area is audited on its own. Its report comes right away, then the next area starts without asking again ("Area 2 of 3"). If the scout still reports more than 80 code files for an area, the plan marks it "wird aufgeteilt" (will be split) with a `--plan` command: in the series, Claude first makes a sub-plan for that folder and checks its areas in its place (one level only).
+3. **Report per area**: Each chosen area is audited on its own. Its report comes right away, then the next area starts without asking again ("Area 2 of 3").
 4. **Overall report**: After the last area, an overview of everything: findings per area as a table, all confirmed findings with P0 first, areas that were not chosen with their command. Claude saves it as `security-audit-bericht.md` if you want.
 5. **Next**: Every report ends with suggestions for what to check next, each with its command: the next area from the plan, folders outside the scope that reviewers ran into while tracing data flows (those named by several reviewers first), lenses that failed, open findings (see [Resume](#resume-instead-of-starting-over)), and findings left unvalidated because of the limit.
 
@@ -197,7 +197,7 @@ npm run eval:tabelle -- evals/results/letzter-lauf.json 2026-12-08
 
 ## Customizing
 
-In `workflows/audit-workflow.js`: `ALL_LENSES` (the 15 lenses), `VALIDATORS` (the 3 angles), `RUBRIC` (what counts as P0/P1), `MAX_PARALLEL`, `MIN_CONFIDENCE`, `VOTES_NEEDED`, `BATCH_SIZE`, `MAX_VALIDATED`, `MAX_FILES`, `PLAN_MIN_FILES` (40), `MAX_PLAN_AREAS` (12), `MAX_AREA_FILES` (80 code files per area), the merge distances, `SECRET_PATTERNS`, `SECURITY_SEVERITY`, `LOCK_TEST_HOST` and `LOCK_MARKER` (must match the hook; a test checks this), and `VERSION` (must match `.claude-plugin/plugin.json`). In `hooks/netzsperre.mjs`: `FETCH_ALLOWED` and `SEARCH_ALLOWED`.
+In `workflows/audit-workflow.js`: `ALL_LENSES` (the 15 lenses), `VALIDATORS` (the 3 angles), `RUBRIC` (what counts as P0/P1), `MAX_PARALLEL`, `MIN_CONFIDENCE`, `VOTES_NEEDED`, `BATCH_SIZE`, `MAX_VALIDATED`, `MAX_FILES`, `PLAN_MIN_FILES` (40), the merge distances, `SECRET_PATTERNS`, `SECURITY_SEVERITY`, `LOCK_TEST_HOST` and `LOCK_MARKER` (must match the hook; a test checks this), and `VERSION` (must match `.claude-plugin/plugin.json`). In `hooks/netzsperre.mjs`: `FETCH_ALLOWED` and `SEARCH_ALLOWED`.
 
 ## Development
 
@@ -206,7 +206,7 @@ npm test
 claude plugin validate . --strict
 ```
 
-The tests run `workflows/audit-workflow.js` with stubbed agents (no real agents, no cost) and cover parallelism, agent types, stopping without the write lock, the network lock self-test against the real hook, switching off the CVE lookup, merging, voting by id and the severity of carried reports, limits, open findings when validators fail, failure reasons, diff mode with line ranges and deleted files, lens selection and skipping, the review plan (when it appears, ranking, unsafe paths, oversized areas), suggestions for the next run, SARIF, language, masking, and input that does not quite match the expected shape (`args` as a JSON string, absolute paths, ids written differently). On top come the hook itself (started like Claude Code does, with JSON on stdin), the eval cases and the eval table script. CI runs them on Linux, Windows and macOS.
+The tests run `workflows/audit-workflow.js` with stubbed agents (no real agents, no cost) and cover parallelism, agent types, stopping without the write lock, the network lock self-test against the real hook, switching off the CVE lookup, merging, voting by id and the severity of carried reports, limits, open findings when validators fail, failure reasons, diff mode with line ranges and deleted files, lens selection and skipping, the review plan (when it appears, ranking, unsafe paths, any number and size of areas), suggestions for the next run, SARIF, language, masking, and input that does not quite match the expected shape (`args` as a JSON string, absolute paths, ids written differently). On top come the hook itself (started like Claude Code does, with JSON on stdin), the eval cases and the eval table script. CI runs them on Linux, Windows and macOS.
 
 ## License
 

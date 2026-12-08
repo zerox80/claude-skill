@@ -888,7 +888,7 @@ test('Prüfplan: --plan erzwingt ihn ohne Selbsttest, --ganz, Pfad, Diff, --nur 
   }
 })
 
-test('Prüfplan: unsichere Pfade aus der Erkundung werden verworfen, gültige bereinigt und begrenzt', async () => {
+test('Prüfplan: unsichere Pfade aus der Erkundung werden verworfen, gültige bereinigt', async () => {
   const bad = ['../etc', '/abs/pfad', 'C:/windows', '--alle', 'src --nur x', 'a/../b', 'src;rm -rf', 'src/$(x)', '.', '', 42]
   const good = ['./services/api/', 'mein ordner', 'apps\\web']
   const many = Array.from({ length: 10 }, (_, i) => area(`pkg${i}`, 'niedrig'))
@@ -896,10 +896,10 @@ test('Prüfplan: unsichere Pfade aus der Erkundung werden verworfen, gültige be
   const scout = bigScout([...bad.map(p => area(p)), ...good.map(p => area(p, 'mittel')), area('services/api'), ...many])
   const { result, logs } = await runWorkflow({ plan: true }, handler({ scout }))
   assert.deepEqual(result.plan.slice(0, 3).map(a => a.path), ['services/api', 'mein ordner', 'apps/web'])
-  assert.equal(result.plan.length, 12)
+  // 13 gültige Bereiche, alle im Plan; verworfen sind nur die unsicheren
+  assert.equal(result.plan.length, 13)
   assert.equal(result.plan[1].command, '/security-audit:audit "mein ordner"')
-  // 13 gültige Bereiche, höchstens 12 im Plan
-  assert.equal(result.stats.planAreasDropped, bad.length + 1)
+  assert.equal(result.stats.planAreasDropped, bad.length)
   assert.ok(logs.some(l => l.includes('verworfen')))
   for (const a of result.plan) assert.doesNotMatch(a.command, /\.\.|--alle|;|\$/)
 })
@@ -1154,27 +1154,24 @@ test('Maskierung: Werte ohne Anführungszeichen nur in Konfigurationsdateien, Co
   assert.equal(byFile['src/user.ts'], code, 'Typen und Ausdrücke im Code werden nicht maskiert')
 })
 
-test('Prüfplan: höchstens 80 Code-Dateien je Bereich, größere bekommen erst einen Teilplan', async () => {
-  const scout = bigScout([area('services/payments', 'hoch', { files: 120 }), area('services/admin', 'mittel', { files: 80 }), area('web', 'niedrig', { files: 30 })], 400)
-  const { result, calls, logs } = await runWorkflow({}, handler({ scout }))
+test('Prüfplan ohne Obergrenzen: beliebig viele Bereiche, beliebig groß, jeder mit normalem Befehl', async () => {
+  const many = Array.from({ length: 40 }, (_, i) => area(`services/s${i}`, i < 5 ? 'hoch' : 'mittel', { files: 25 }))
+  const huge = area('monolith', 'hoch', { files: 900 })
+  const { result, calls } = await runWorkflow({}, handler({ scout: bigScout([huge, ...many], 2000) }))
   assert.equal(result.mode, 'plan')
-  assert.match(calls[0].prompt, /höchstens 80 Code-Dateien/)
-  assert.deepEqual(result.plan.map(a => [a.path, a.oversized, a.command]), [
-    ['services/payments', true, '/security-audit:audit services/payments --plan'],
-    ['services/admin', false, '/security-audit:audit services/admin'],
-    ['web', false, '/security-audit:audit web'],
-  ])
-  assert.equal(result.maxAreaFiles, 80)
-  assert.equal(result.planFiles, 230)
-  assert.equal(result.codeFiles, 400)
-  assert.equal(result.stats.planAreasOversized, 1)
-  assert.ok(logs.some(l => l.includes('mehr als 80 Code-Dateien') && l.includes('services/payments')))
-
-  // Der Teilplan für den großen Bereich: nur Bereiche darunter
-  const sub = bigScout([area('services/payments/api', 'hoch', { files: 60 }), area('services/payments/worker', 'mittel', { files: 50 }), area('web')], 120)
-  const subPlan = await runWorkflow({ scope: 'services/payments', plan: true }, handler({ scout: sub }))
-  assert.deepEqual(subPlan.result.plan.map(a => a.path), ['services/payments/api', 'services/payments/worker'])
-  assert.equal(subPlan.result.stats.planAreasOversized, 0)
+  assert.equal(result.plan.length, 41)
+  assert.equal(result.stats.planAreasDropped, 0)
+  assert.deepEqual(result.plan[0], {
+    rank: 1, path: 'monolith', title: 'monolith', why: 'monolith nimmt Eingaben an', risk: 'hoch', lenses: ['authz'], files: 900,
+    command: '/security-audit:audit monolith',
+  })
+  assert.ok(result.plan.every(a => !/--plan/.test(a.command)), 'kein Teilplan mehr')
+  assert.equal(result.planFiles, 900 + 40 * 25)
+  assert.equal(result.maxAreaFiles, undefined)
+  assert.equal(result.stats.planAreasOversized, undefined)
+  const prompt = calls[0].prompt
+  assert.match(prompt, /keine Obergrenze, weder für die Zahl der Bereiche noch für ihre Größe/)
+  assert.doesNotMatch(prompt, /höchstens \d+ (Code-Dateien|Bereiche)/)
 })
 
 test('Ohne args (Workflow direkt als Befehl gestartet) läuft kein Agent', async () => {

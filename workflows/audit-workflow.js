@@ -135,12 +135,7 @@ const WANT_SARIF = input.sarif === true
 // und der Workflow hört nach der Erkundung auf. plan: true erzwingt das, plan: false schaltet es ab.
 // Automatisch nur ohne Pfad, Diff, --nur und --alle, ab PLAN_MIN_FILES Code-Dateien und mindestens 2 Bereichen.
 const PLAN_MIN_FILES = 40
-// 12 Bereiche zu höchstens MAX_AREA_FILES Dateien decken bis zu 960 Code-Dateien ab
-const MAX_PLAN_AREAS = 12
-// Ein Bereich soll so klein sein, dass ein Prüfer je Schwerpunkt ihn gründlich liest. Größere Ordner teilt die
-// Erkundung in Unterordner auf. Meldet sie trotzdem mehr, bekommt der Bereich erst einen Teilplan (--plan),
-// statt in einem zu großen Lauf geprüft zu werden.
-const MAX_AREA_FILES = 80
+// Wie viele Bereiche der Plan hat und wie groß sie sind, entscheidet die Erkundung: Es gibt keine Obergrenze.
 // Vorschläge für den nächsten Lauf im Ergebnis
 const MAX_NEXT_STEPS = 5
 // Muss zu .claude-plugin/plugin.json passen (ein Test prüft das)
@@ -1084,8 +1079,8 @@ const planInstructions = `
 Prüfplan (zusätzlich):
 7. codeFiles: Zähle mit Glob die Code-Dateien im Scope, ohne Tests, Doku, Beispiele, Vendor-Ordner und generierten Code.
 8. areas: Teile den Scope in Bereiche, die sich einzeln gut prüfen lassen: Ordner, bei Bedarf einzelne Dateien, z. B. je Dienst, je Anwendung oder je Schicht (API, Admin, Worker, Frontend). Für jeden Bereich path (relativ zum Repo-Root), title, why (was dort von außen hereinkommt und warum es riskant ist, 1 bis 2 Sätze), risk (hoch, mittel, niedrig), lenses (die Schwerpunkte, die dort am meisten zählen) und files (Zahl der Code-Dateien, mit Glob gezählt wie codeFiles).
-   Ein Bereich hat höchstens ${MAX_AREA_FILES} Code-Dateien, damit ihn ein Prüfer gründlich lesen kann. Ist ein Ordner größer, teile ihn in Unterordner oder Gruppen von Unterordnern auf, jeder mit eigenem Eintrag. Geht das nicht (z. B. sehr viele Dateien in einem Ordner), gib ihn trotzdem an, mit der echten Zahl in files.
-   Reihenfolge nach Risiko: zuerst, wo nicht vertrauenswürdige Eingaben auf Anmeldung, Rechte, Geld, Dateien, Befehle, Datenbanken oder Geheimnisse treffen; zuletzt, was nur intern läuft. Höchstens ${MAX_PLAN_AREAS} Bereiche; reichen sie nicht für alles, nimm die riskantesten. Doku, Tests, Beispiele, Vendor-Ordner und generierter Code sind kein eigener Bereich. Ist das Projekt klein oder nicht sinnvoll teilbar, gib nur einen Bereich an.
+   Es gibt keine Obergrenze, weder für die Zahl der Bereiche noch für ihre Größe: Gib so viele Bereiche an, wie der Scope braucht, damit der ganze Code abgedeckt ist, und schneide sie so, wie es zum Projekt passt.
+   Reihenfolge nach Risiko: zuerst, wo nicht vertrauenswürdige Eingaben auf Anmeldung, Rechte, Geld, Dateien, Befehle, Datenbanken oder Geheimnisse treffen; zuletzt, was nur intern läuft. Doku, Tests, Beispiele, Vendor-Ordner und generierter Code sind kein eigener Bereich. Ist das Projekt klein oder nicht sinnvoll teilbar, gib nur einen Bereich an.
 `
 
 // Der Selbsttest der Netzwerk-Sperre läuft neben der Erkundung, nur wenn ein Schwerpunkt nachschlagen soll und
@@ -1141,7 +1136,6 @@ function cleanAreas(list) {
       risk: Object.prototype.hasOwnProperty.call(RISK_RANK, a.risk) ? a.risk : 'mittel',
       lenses: (Array.isArray(a.lenses) ? a.lenses : []).filter(id => LENS_IDS.includes(id)),
       files: Number.isInteger(a.files) && a.files >= 0 ? a.files : null,
-      oversized: Number.isInteger(a.files) && a.files > MAX_AREA_FILES,
     })
   }
   // Nach Risiko, innerhalb einer Stufe in der Reihenfolge der Erkundung
@@ -1149,9 +1143,7 @@ function cleanAreas(list) {
     .map((a, i) => ({ a, i }))
     .sort((x, y) => RISK_RANK[x.a.risk] - RISK_RANK[y.a.risk] || x.i - y.i)
     .map(x => x.a)
-  dropped += Math.max(0, ranked.length - MAX_PLAN_AREAS)
-  // Zu große Bereiche bekommen als Befehl einen Teilplan statt eines Checks
-  const areas = ranked.slice(0, MAX_PLAN_AREAS).map((a, i) => ({ rank: i + 1, ...a, command: auditCommand(a.path, a.oversized ? '--plan' : '') }))
+  const areas = ranked.map((a, i) => ({ rank: i + 1, ...a, command: auditCommand(a.path) }))
   return { areas, dropped }
 }
 
@@ -1163,11 +1155,7 @@ if (PLAN_MODE !== 'aus') {
     log(areas.length
       ? `Prüfplan mit ${areas.length} Bereichen, zuerst ${areas[0].path}. Geprüft wird erst nach Auswahl.`
       : 'Kein Prüfplan: Die Erkundung hat keine Bereiche geliefert.')
-    if (dropped) log(`${dropped} vorgeschlagene Bereiche verworfen (ungültiger Pfad, außerhalb des Scopes oder über der Obergrenze).`)
-    const oversized = areas.filter(a => a.oversized)
-    if (oversized.length) {
-      log(`${oversized.length} Bereiche haben mehr als ${MAX_AREA_FILES} Code-Dateien und werden vor der Prüfung aufgeteilt: ${oversized.map(a => a.path).join(', ')}`)
-    }
+    if (dropped) log(`${dropped} vorgeschlagene Bereiche verworfen (ungültiger Pfad oder außerhalb des Scopes).`)
     // Wie viele Code-Dateien der Plan ungefähr abdeckt (Bereiche ohne Zahl zählen nicht mit)
     const planFiles = areas.reduce((sum, a) => sum + (a.files || 0), 0)
     return deepMask({
@@ -1177,12 +1165,11 @@ if (PLAN_MODE !== 'aus') {
       repo: { summary: map.summary, stack: map.stack || [] },
       codeFiles,
       planFiles,
-      maxAreaFiles: MAX_AREA_FILES,
       plan: areas,
       fullRepoCommand: auditCommand(SCOPE, '--ganz'),
       failures,
       injectionAttempts,
-      stats: stats({ reviewers: 0, lenses: [], planAreas: areas.length, planAreasDropped: dropped, planAreasOversized: oversized.length }),
+      stats: stats({ reviewers: 0, lenses: [], planAreas: areas.length, planAreasDropped: dropped }),
     })
   }
   if (PLAN_MODE === 'auto') log(`Kein Prüfplan nötig (${codeFiles === null ? 'Größe unbekannt' : `${codeFiles} Code-Dateien`}, ${areas.length} Bereiche): das ganze Repo wird geprüft.`)
